@@ -1,0 +1,257 @@
+diff --git a/docs/zh/memcache_c++_api.md b/docs/zh/memcache_c++_api.md
+index a490f3da9afb299ce9fc4873358f170d04ab9bcf..fd9419c776ff021c44550e0f9f3035a26a198f63 100644
+--- a/docs/zh/memcache_c++_api.md
++++ b/docs/zh/memcache_c++_api.md
+@@ -800,6 +800,13 @@ virtual int GetLocalServiceId(uint32_t &localServiceId) = 0;
+ 
+ 以下接口用于 PD 分离共池场景，要求 `Init` 时 `initBm=true` 建池完成后调用；未建池返回 `MMC_CLIENT_NOT_INIT`（`-3019`）。`ObjectStore` 为这些方法提供默认实现，未实现时返回 `MMC_API_NOT_SUPPORTED`（`-3021`）。
+ 
++#### GetDramPoolGva
++
++`int GetDramPoolGva(uint64_t &gva)`
++
++启用 BM 并完成初始化后查询当前池的 Host GVA 窗口起点（peer rank 0）。成功返回 0，失败返回错误码。
++查询不会分配内存或保护对象。该值仅在当前 BM 会话有效，使用前需在各设备上转换并校验 DVA。
++
+ #### SparseCopy
+ 
+ ```c++
+diff --git a/docs/zh/memcache_c_api.md b/docs/zh/memcache_c_api.md
+index 18e5b48f0ea0c985cba5c1e84eb6feb191108c23..f033aacd9eac103856d4823a8bb3dcb8d20c5905 100644
+--- a/docs/zh/memcache_c_api.md
++++ b/docs/zh/memcache_c_api.md
+@@ -645,6 +645,13 @@ int32_t mmcc_batch_get(const char **keys, uint32_t keys_count, mmc_buffer *bufs,
+ 
+ 以下接口用于 PD 分离共池场景，要求在 `mmc_init` 时以 `init_bm=True` 建池后调用；池未建好时返回 `MMC_CLIENT_NOT_INIT`（`-3019`）。
+ 
++#### mmcc_get_dram_pool_gva
++
++`int32_t mmcc_get_dram_pool_gva(uint64_t *gva)`
++
++启用 BM 并完成初始化后查询当前池的 Host GVA 窗口起点（peer rank 0）。成功返回 0，失败返回错误码。
++查询不会分配内存或保护对象。该值仅在当前 BM 会话有效，使用前需在各设备上转换并校验 DVA。
++
+ #### mmcc_bm_sparse_copy
+ 
+ ```c
+diff --git a/docs/zh/memcache_python_api.md b/docs/zh/memcache_python_api.md
+index 35c5fbfc9faf5a468e0f77d7c4596563c1dcb2be..cdb6f439c40506e6332f3d346a889b8e7fa4d60d 100644
+--- a/docs/zh/memcache_python_api.md
++++ b/docs/zh/memcache_python_api.md
+@@ -341,6 +341,13 @@ store.get_local_service_id()
+ 
+ 获取本地服务ID，即 BM rank ID。
+ 
++#### get_dram_pool_gva
++
++`gva = store.get_dram_pool_gva()`
++
++启用 BM 并完成初始化后查询当前池的 Host GVA 窗口起点（peer rank 0）。失败时抛出 RuntimeError。
++查询不会分配内存或保护对象。该值仅在当前 BM 会话有效，使用前需在各设备上转换并校验 DVA。
++
+ #### sparse_copy
+ 
+ ```python
+diff --git a/src/memcache/csrc/client/mmc_client_default.cpp b/src/memcache/csrc/client/mmc_client_default.cpp
+index 5e3ebbe1039174cd673fe55c3e70e1e750574531..332624a04b23fb4d0025027612d8b7cc0ab47804 100644
+--- a/src/memcache/csrc/client/mmc_client_default.cpp
++++ b/src/memcache/csrc/client/mmc_client_default.cpp
+@@ -1718,6 +1718,12 @@ Result MmcClientDefault::UnRegisterBuffer(uint64_t addr, uint64_t size)
+     return result;
+ }
+ 
++Result MmcClientDefault::GetDramPoolGva(uint64_t &gva)
++{
++    MMC_VALIDATE_RETURN(bmInitialized_ && bmProxy_ != nullptr, "BM client not ready", MMC_CLIENT_NOT_INIT);
++    return bmProxy_->GetDramPoolGva(gva);
++}
++
+ Result MmcClientDefault::SparseCopy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr,
+                                     uint64_t stream)
+ {
+diff --git a/src/memcache/csrc/client/mmc_client_default.h b/src/memcache/csrc/client/mmc_client_default.h
+index e0c169be35c4fcc003f21d41628eee1964e39956..73b0375979d5443a120152d443b1e536dd82d657 100644
+--- a/src/memcache/csrc/client/mmc_client_default.h
++++ b/src/memcache/csrc/client/mmc_client_default.h
+@@ -136,6 +136,7 @@ public:
+ 
+     Result UnRegisterBuffer(uint64_t addr, uint64_t size);
+ 
++    Result GetDramPoolGva(uint64_t &gva);
+     Result SparseCopy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr, uint64_t stream);
+ 
+     uint32_t RankId() const
+diff --git a/src/memcache/csrc/local_service/mmc_bm_proxy.cpp b/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
+index 31e55c75bd5560f53a2f1d7cb1e5379c65d87a76..14644266d1cd68f49b64cb1b116470b98dd4a7b4 100644
+--- a/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
++++ b/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
+@@ -13,6 +13,7 @@
+ #include <algorithm>
+ #include <numeric>
+ #include "mmc_logger.h"
++#include "mmc_define.h"
+ #include "mmc_smem_bm_helper.h"
+ #include "mmc_ptracer.h"
+ #include "smem_bm_api.h"
+@@ -208,6 +209,18 @@ Result MmcBmProxy::Copy(uint64_t srcBmAddr, uint64_t dstBmAddr, uint64_t size, s
+     return ret;
+ }
+ 
++Result MmcBmProxy::GetDramPoolGva(uint64_t &gva)
++{
++    std::lock_guard<std::mutex> lock(mutex_);
++    MMC_VALIDATE_RETURN(started_ && handle_ != nullptr, "BM pool not ready", MMC_CLIENT_NOT_INIT);
++    // The local rank may contribute no DRAM. Peer zero denotes the common window origin.
++    constexpr uint16_t originRank = 0;
++    auto ptr = MFSmemApi::SmemBmPtrByMemType(handle_, SMEM_MEM_TYPE_HOST, originRank);
++    MMC_VALIDATE_RETURN(ptr != nullptr, "BM DRAM window unavailable", MMC_ERROR);
++    gva = reinterpret_cast<uint64_t>(ptr);
++    return MMC_OK;
++}
++
+ Result MmcBmProxy::SparseCopy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr, uint64_t stream)
+ {
+     if (handle_ == nullptr) {
+diff --git a/src/memcache/csrc/local_service/mmc_bm_proxy.h b/src/memcache/csrc/local_service/mmc_bm_proxy.h
+index 09013f6e0bd1d5733d8dd69015dc98f82d400e86..f6873ba634586268bfc412a6b6a282de5479416c 100644
+--- a/src/memcache/csrc/local_service/mmc_bm_proxy.h
++++ b/src/memcache/csrc/local_service/mmc_bm_proxy.h
+@@ -64,6 +64,7 @@ public:
+     Result UpdateStoreUrl(const std::string &url);
+     Result UpdateLogLevel(int32_t level);
+     Result Copy(uint64_t srcBmAddr, uint64_t dstBmAddr, uint64_t size, smem_bm_copy_type type);
++    Result GetDramPoolGva(uint64_t &gva);
+     Result SparseCopy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr, uint64_t stream);
+     Result Put(const mmc_buffer *buf, uint64_t bmAddr, uint64_t size);
+     Result Get(const mmc_buffer *buf, uint64_t bmAddr, uint64_t size);
+diff --git a/src/memcache/csrc/mmc_client.cpp b/src/memcache/csrc/mmc_client.cpp
+index 27e951f6ff47a7e5e7eb67398646f9c01b02ec7b..6cca62d8042eb8e627a5aae4596798b6571b8117 100644
+--- a/src/memcache/csrc/mmc_client.cpp
++++ b/src/memcache/csrc/mmc_client.cpp
+@@ -92,6 +92,15 @@ int32_t mmcc_unregister_buffer(uint64_t addr, uint64_t size)
+     return MmcClientDefault::GetInstance()->UnRegisterBuffer(addr, size);
+ }
+ 
++MMC_API int32_t mmcc_get_dram_pool_gva(uint64_t *gva)
++{
++    MMC_VALIDATE_RETURN(gva != nullptr, "Missing DRAM pool output", MMC_INVALID_PARAM);
++    *gva = 0;
++    auto client = MmcClientDefault::GetInstance();
++    MMC_VALIDATE_RETURN(client != nullptr, "Client not initialized", MMC_CLIENT_NOT_INIT);
++    return client->GetDramPoolGva(*gva);
++}
++
+ MMC_API int32_t mmcc_bm_sparse_copy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr,
+                                     uint64_t stream)
+ {
+diff --git a/src/memcache/csrc/mmcache_store.cpp b/src/memcache/csrc/mmcache_store.cpp
+index d0bcd7329aff46f211e5bb222ae9629257f53b9d..b9f4bf613b675568bed174490d936f9672413f33 100644
+--- a/src/memcache/csrc/mmcache_store.cpp
++++ b/src/memcache/csrc/mmcache_store.cpp
+@@ -256,6 +256,11 @@ int MmcacheStore::GetLocalServiceId(uint32_t &localServiceId)
+     return mmcc_local_service_id(&localServiceId);
+ }
+ 
++int MmcacheStore::GetDramPoolGva(uint64_t &gva)
++{
++    return mmcc_get_dram_pool_gva(&gva);
++}
++
+ int MmcacheStore::SparseCopy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr, uint64_t stream)
+ {
+     return mmcc_bm_sparse_copy(srcPtrs, dstPtrs, lenPtrs, countPtr, stream);
+diff --git a/src/memcache/csrc/mmcache_store.h b/src/memcache/csrc/mmcache_store.h
+index 731db46cce4e069dba4e05989838ff74881f87f1..b3dc6b9b70d42835316e1e735e9e79f989894c80 100644
+--- a/src/memcache/csrc/mmcache_store.h
++++ b/src/memcache/csrc/mmcache_store.h
+@@ -163,6 +163,8 @@ public:
+      */
+     std::vector<int> SoftPinDec(const std::vector<std::string> &keys) override;
+ 
++    int GetDramPoolGva(uint64_t &gva) override;
++
+     int SparseCopy(uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr,
+                    uint64_t stream = 0) override;
+ 
+diff --git a/src/memcache/csrc/python_wrapper/pymmc.cpp b/src/memcache/csrc/python_wrapper/pymmc.cpp
+index 8a3793589e92f8cfffc169aff47f1cc38c79b177..1ffe3cc695eb40e92f967a87d0b70e2c0e3a4210 100644
+--- a/src/memcache/csrc/python_wrapper/pymmc.cpp
++++ b/src/memcache/csrc/python_wrapper/pymmc.cpp
+@@ -1439,6 +1439,17 @@ void BindStoreListCopyLayers(py::class_<MmcacheStore> &store)
+ 
+ void BindStoreBmPool(py::class_<MmcacheStore> &store)
+ {
++    store.def(
++        "get_dram_pool_gva",
++        [](MmcacheStore &self) {
++            uint64_t gva = 0;
++            int ret = self.GetDramPoolGva(gva);
++            if (ret != MMC_OK) {
++                throw std::runtime_error("BM DRAM window query failed: " + std::to_string(ret));
++            }
++            return gva;
++        },
++        "Get the joined BM Host window origin. This does not allocate or pin any memory.");
+     store.def(
+         "sparse_copy",
+         [](MmcacheStore &self, uint64_t srcPtrs, uint64_t dstPtrs, uint64_t lenPtrs, uint64_t countPtr,
+diff --git a/src/memcache/include/cpp/mmcache.h b/src/memcache/include/cpp/mmcache.h
+index 8d547a59a6579cacda29d70fde978da2a7e4bc09..6262c159480c657c47525db469882c96245134f1 100644
+--- a/src/memcache/include/cpp/mmcache.h
++++ b/src/memcache/include/cpp/mmcache.h
+@@ -446,6 +446,13 @@ public:
+         (void)stream;
+         return MMC_API_NOT_SUPPORTED;
+     }
++
++    /** @brief Query the common Host GVA origin after Init with BM enabled. */
++    virtual int GetDramPoolGva(uint64_t &gva)
++    {
++        gva = 0;
++        return MMC_API_NOT_SUPPORTED;
++    }
+ };
+ 
+ } // namespace mmc
+diff --git a/src/memcache/include/mmc_client.h b/src/memcache/include/mmc_client.h
+index fbd670f1d10c0483f508fcb08b1d4faf27140912..70882de246df1849f41748e7c238700cd9056ae4 100644
+--- a/src/memcache/include/mmc_client.h
++++ b/src/memcache/include/mmc_client.h
+@@ -49,6 +49,9 @@ int32_t mmcc_register_buffer(uint64_t addr, uint64_t size);
+  */
+ int32_t mmcc_unregister_buffer(uint64_t addr, uint64_t size);
+ 
++/** @brief Return the DRAM window origin of the joined BM pool. */
++int32_t mmcc_get_dram_pool_gva(uint64_t *gva);
++
+ /**
+  * @brief Device-descriptor sparse copy (AIV), asynchronous launch to stream.
+  *
+diff --git a/test/ut/testcase/memcache/csrc/local_service/test_mmcache_store.cpp b/test/ut/testcase/memcache/csrc/local_service/test_mmcache_store.cpp
+index b5a396610f11fcb50913479eda458cd5bd9c04d4..11f5d1acd8909284d38b35b0cd944f42f5cc444b 100644
+--- a/test/ut/testcase/memcache/csrc/local_service/test_mmcache_store.cpp
++++ b/test/ut/testcase/memcache/csrc/local_service/test_mmcache_store.cpp
+@@ -802,6 +802,7 @@ TEST_F(TestMmcacheStore, CopyBlob_SsdToDram)
+     std::remove(confPath.c_str());
+ }
+ 
++// 场景：初始化后查询 BM Host 窗口，C 和 C++ 返回相同基址，拒绝空输出指针。
+ // 场景：通过 MemCache 建池配置 PD 共池参数后执行稀疏搬运。
+ // 预期：sparse_copy 透传成功；非法入参返回错误码。
+ TEST_F(TestMmcacheStore, BmSparseCopy)
+@@ -837,6 +838,15 @@ TEST_F(TestMmcacheStore, BmSparseCopy)
+     std::shared_ptr<ObjectStore> store = ObjectStore::CreateObjectStore();
+     ASSERT_EQ(store->Init(0), MMC_OK);
+ 
++    constexpr uint64_t mockHostOrigin = 0x800000000ULL;
++    uint64_t origin = 0;
++    EXPECT_EQ(mmcc_get_dram_pool_gva(nullptr), MMC_INVALID_PARAM);
++    ASSERT_EQ(mmcc_get_dram_pool_gva(&origin), MMC_OK);
++    EXPECT_EQ(origin, mockHostOrigin);
++    origin = 0;
++    ASSERT_EQ(store->GetDramPoolGva(origin), MMC_OK);
++    EXPECT_EQ(origin, mockHostOrigin);
++
+     EXPECT_EQ(mmcc_bm_sparse_copy(0x1000, 0x2000, 0x3000, 0x4000, 0x5000), MMC_OK);
+     EXPECT_EQ(mmcc_bm_sparse_copy(0U, 0x2000, 0x3000, 0x4000, 0U), MMC_INVALID_PARAM);
+     EXPECT_EQ(store->SparseCopy(0x1000, 0x2000, 0x3000, 0x4000, 0x5000), MMC_OK);
