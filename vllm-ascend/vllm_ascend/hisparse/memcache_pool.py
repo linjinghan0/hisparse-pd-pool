@@ -354,6 +354,13 @@ class MemCacheWorker:
                 self.store.close()
 
 
+def get_memcache_worker(config) -> MemCacheWorker:
+    worker = _SESSIONS.get(config.instance_id)
+    if worker is None or worker.closed:
+        raise RuntimeError("The HiSparse MemCache worker must be bound in this UniProc engine")
+    return worker
+
+
 class MemCacheScheduler(HostViewProvider):
     call_timeout_s = 0.1
 

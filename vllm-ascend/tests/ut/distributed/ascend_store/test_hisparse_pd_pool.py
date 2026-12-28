@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+import hashlib
+import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
@@ -9,7 +12,10 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import IndexerDestination, _Import
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import decode_handoff, describe, layout_id
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import HiSparseProducerIO, _main_layout
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL
 
 from .test_shared_io import MemoryBackend
 
@@ -79,3 +85,62 @@ class TestHiSparseProducer(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "partially"):
                     self.io.finish(session)
                 self.assertFalse(self.store.readable)
+
+    def test_wire_keys_and_batched_indexer_components(self):
+        name = "layers.0.indexer"
+        indexer = SharedPoolLayout(
+            KeyMetadata("model", 0, 0, 0, 1),
+            {name: self.spec},
+            local_tp=1,
+            store_tp=1,
+            rank=0,
+            chunk_size=128,
+            hash_block_size=128,
+            cache_prefix="hisparse-pd-v1/model",
+        )
+        parts = [torch.arange(6 * 64 * w, dtype=torch.float32).reshape(6, 64, 1, w) for w in (8, 1)]
+        indexer.register({name: parts}, 3)
+        target = [torch.full_like(t, -1) for t in parts]
+        dest = IndexerDestination(SimpleNamespace(block_size=128, kv_cache_specs={name: self.spec}), {name: target}, {})
+        layouts = [(0, self.layout, False), (1, indexer, False)]
+        info = describe(SimpleNamespace(prefix_layouts=lambda: layouts), self.main, "model")
+        info.update(prompt="tail", model="model", hash_block=128)
+        families = [(False, g, layout.family) for g, layout, _ in layouts]
+        params = dict(
+            hisparse_pd=info,
+            pool_pd_protocol=POOL_PD_PROTOCOL,
+            pool_pd_store_tp=1,
+            pool_pd_schema=hashlib.sha256(repr(families).encode()).hexdigest(),
+            pool_pd_handoff_id="handoff",
+            remote_num_prompt_tokens=135,
+        )
+        request = SimpleNamespace(
+            prompt_token_ids=list(range(135)), kv_transfer_params=json.loads(json.dumps(params)), block_hashes=[b"abc"]
+        )
+        kwargs = dict(
+            model="model",
+            expected_layout=layout_id("model", self.main, dest.signature),
+            main=self.main,
+            index_block=128,
+            hash_block=128,
+        )
+        with patch("vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff.prompt_digest", return_value="tail"):
+            source = decode_handoff(request, **kwargs)
+            request.kv_transfer_params["pool_pd_schema"] = "wrong"
+            with self.assertRaisesRegex(ValueError, "schema"):
+                decode_handoff(request, **kwargs)
+        self.assertEqual(source.main, (self.layout.key(0, "616263"), self.layout.key(0, "partial_7_tail")))
+        plans = indexer.objects(0, 1, "616263") + indexer.partial_objects(128, 2, "tail", 7)
+        session = self.io.begin(plans, writing=True)
+        self.send(session, name)
+        self.io.finish(session)
+        self.store.batch_get_into_layers = Mock(
+            side_effect=lambda keys, ptrs, sizes, direction: self.store.get(keys, ptrs, sizes)
+        )
+        job = _Import("req", source, (), (), (2, 1), frozenset({1, 2}))
+        dest.load(self.store, job)
+        self.store.batch_get_into_layers.assert_called_once()
+        for src, dst in zip(parts, target, strict=True):
+            torch.testing.assert_close(dst[4:6], src[2:4])
+            torch.testing.assert_close(dst[2, :7], src[4, :7])
+            self.assertTrue(torch.all(dst[2, 7:] == -1))

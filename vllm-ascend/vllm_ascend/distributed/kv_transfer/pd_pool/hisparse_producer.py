@@ -15,8 +15,13 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemcacheStoreLayoutIO,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_transfer import parse_dram_pool_gva
+
+# UniProc scheduler and worker share only registration metadata, never addresses.
+_PRODUCER_FORMATS: dict[str, dict] = {}
 
 
 def _main_layout(groups) -> MainKVLayout:
@@ -105,13 +110,13 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         self.main = _main_layout(kv_cache_config.kv_cache_groups)
         self.pool_gva = parse_dram_pool_gva(extra.get("host_pool_provider", {}).get("dram_pool_gva"))
         prefix = extra.get("cache_prefix")
-        if not isinstance(prefix, str) or not prefix:
-            raise ValueError("HiSparse PD requires a cache_prefix identifying the model and weights")
+        self.prefix = prefix
+        self.instance = vllm_config.instance_id
         # Include the format in both lookup keys and the handoff schema before
         # the worker registers its groups. Leave the engine's config untouched.
         config = copy(vllm_config)
         config.kv_transfer_config = copy(transfer)
-        config.kv_transfer_config.kv_connector_extra_config = dict(extra, cache_prefix="hisparse-pd-v1/" + prefix)
+        config.kv_transfer_config.kv_connector_extra_config = dict(extra, cache_prefix=format_prefix(prefix))
         super().__init__(config, role, kv_cache_config)
 
     def register_kv_caches(self, caches):
@@ -129,3 +134,25 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
             raise RuntimeError("HiSparse PD caches are already registered")
         transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
         super().register_kv_caches(caches)
+        _PRODUCER_FORMATS[self.instance] = describe(transfer, self.main, self.prefix)
+
+    def request_finished_all_groups(self, request, block_ids):
+        delay, params = super().request_finished_all_groups(request, block_ids)
+        if params is not None:
+            params["hisparse_pd"] = dict(
+                _PRODUCER_FORMATS[self.instance],
+                model=self._vllm_config.model_config.model.split("/")[-1],
+                prompt=prompt_digest(request),
+                hash_block=self._get_scheduler().request_hash_block_size,
+            )
+        return delay, params
+
+    def request_finished(self, request, block_ids):
+        return self.request_finished_all_groups(request, (block_ids,))
+
+    def shutdown(self):
+        try:
+            super().shutdown()
+        finally:
+            if self.worker is not None:
+                _PRODUCER_FORMATS.pop(self.instance, None)

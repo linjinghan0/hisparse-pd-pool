@@ -1,0 +1,221 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Single-rank HiSparse PD loader with synchronous bulk Indexer import."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+    HiSparseConnectorMetadata,
+)
+from vllm.logger import logger
+from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
+from vllm.v1.hisparse.host_pool_provider import HostPageSource
+
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, layout_id
+from vllm_ascend.hisparse.connector import HiSparseConnector as AscendHiSparseConnector
+from vllm_ascend.hisparse.memcache_pool import get_memcache_worker
+from vllm_ascend.hisparse.memcache_refs import page_ref
+
+
+@dataclass(frozen=True)
+class _Import:
+    request_id: str
+    handoff: Handoff
+    host_ids: tuple[int, ...]
+    writable: tuple[tuple[int, int], ...]
+    index_ids: tuple[int, ...]
+    index_destinations: frozenset[int]
+
+
+@dataclass
+class _Metadata(HiSparseConnectorMetadata):
+    imports: tuple[_Import, ...]
+
+
+class IndexerDestination:
+    """Match #21000's layer/component/token order, respecting physical page gaps."""
+
+    def __init__(self, group, caches, context):
+        self.block = group.block_size
+        self.parts = []
+        signature = []
+        for name in group.kv_cache_specs:
+            value = caches[name]
+            parts = (value,) if isinstance(value, torch.Tensor) else value
+            stride = getattr(context.get(name), "hisparse_block_stride", 1)
+            components = []
+            for tensor in parts:
+                if not tensor.numel():
+                    continue
+                if tensor.ndim == 3:
+                    tensor = tensor.unsqueeze(2)
+                if tensor.ndim != 4 or tensor.shape[2] != 1 or not tensor[0].is_contiguous():
+                    raise ValueError("Expected packed Indexer K/scale rows")
+                if stride < 1 or self.block % tensor.shape[1]:
+                    raise ValueError("Invalid Indexer page geometry")
+                self.parts.append(tensor[::stride])
+                components.append((tensor.shape[-1], str(tensor.dtype)))
+            if not components:
+                raise ValueError("Missing Indexer components")
+            signature.append((name, tuple(components)))
+        self.signature = tuple(signature)
+
+    def load(self, store, job: _Import):
+        keys, addresses, sizes = [], [], []
+        source = job.handoff
+        for i, key in enumerate(source.indexer):
+            start = i * source.index_block
+            if start >= source.tokens - 1:
+                break
+            page, offset = divmod(start, self.block)
+            block_id = job.index_ids[page]
+            if block_id not in job.index_destinations:
+                continue
+            if block_id <= 0:
+                raise ValueError("Null Indexer destination")
+            ptrs, lengths = [], []
+            rows = min(source.index_block, source.tokens - start)
+            for tensor in self.parts:
+                pos = block_id * self.block + offset
+                remaining = rows
+                while remaining:
+                    kernel, row = divmod(pos, tensor.shape[1])
+                    count = min(remaining, tensor.shape[1] - row)
+                    ptrs.append(tensor[kernel, row].data_ptr())
+                    lengths.append(count * tensor.shape[-1] * tensor.element_size())
+                    pos += count
+                    remaining -= count
+            keys.append(key)
+            addresses.append(ptrs)
+            sizes.append(lengths)
+        if keys:
+            status = store.batch_get_into_layers(keys, addresses, sizes, 1)
+            if status is None or len(status) != len(keys) or any(status):
+                raise RuntimeError("Incomplete Indexer import")
+
+
+class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
+    """Keep R2's connector name so its Host provider and transfer engine stay active."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        transfer = vllm_config.kv_transfer_config
+        extra = transfer.kv_connector_extra_config
+        if (
+            transfer.kv_role != "kv_consumer"
+            or vllm_config.speculative_config is not None
+            or extra.get("host_pool_provider", {}).get("provider") != "ascend_memcache"
+        ):
+            raise ValueError("HiSparse PD requires the MemCache consumer without speculation")
+        (self.host_gid,) = kv_cache_config.host_group_ids
+        (self.index_gid,) = [i for i, g in enumerate(kv_cache_config.kv_cache_groups) if g.role == "hisparse_indexer"]
+        self.index_group = kv_cache_config.kv_cache_groups[self.index_gid]
+        self.prefix = extra["cache_prefix"]
+        self.model = vllm_config.model_config.model.split("/")[-1]
+        _, self.hash_block = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+        self.pending = {}
+        self.matches = {}
+        self.results = KVConnectorTransferResults()
+        super().__init__(vllm_config, role, kv_cache_config)
+
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        super().bind_kv_cache_manager(kv_cache_manager)
+        # A standalone connector has no MultiConnector to select the source.
+        kv_cache_manager.get_load_connector = lambda request: self
+
+    def register_kv_caches(self, kv_caches):
+        super().register_kv_caches(kv_caches)
+        worker = get_memcache_worker(self._vllm_config)
+        self.indexer = IndexerDestination(
+            self.index_group, kv_caches, self._vllm_config.compilation_config.static_forward_context
+        )
+        worker.pd_layout = layout_id(self.prefix, worker.binding.layout, self.indexer.signature)
+
+    def get_loaded_kv_cache_group_ids(self, request):
+        return self.host_gid, self.index_gid
+
+    def get_kv_load_failure_policy(self, request, end_token):
+        return "fail"
+
+    def get_max_recompute_tokens(self, request):
+        return 1 if (request.kv_transfer_params or {}).get("hisparse_pd") else None
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
+            return 0, False
+        worker = get_memcache_worker(self._vllm_config)
+        source = decode_handoff(
+            request,
+            model=self.model,
+            expected_layout=worker.pd_layout,
+            main=worker.binding.layout,
+            index_block=self.index_group.block_size,
+            hash_block=self.hash_block,
+        )
+        self.matches[request.request_id] = (source, num_computed_tokens)
+        # R2's pending-import path accepts a partial last page and restores Resident
+        # on completion. The worker itself performs one synchronous receive.
+        count = max(0, source.tokens - 1 - num_computed_tokens)
+        return count, bool(count)
+
+    def get_host_page_refs(self, request, start_page, end_page):
+        source, _ = self.matches[request.request_id]
+        return {i: page_ref(source.main[i]) for i in range(start_page, end_page)}
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        rid = request.request_id
+        match = self.matches.pop(rid, None)
+        if match is None:
+            return
+        source, local = match
+        if not num_external_tokens:
+            return
+        if local + num_external_tokens != source.tokens - 1:
+            raise ValueError("Incomplete mandatory PD prefix")
+        ids = blocks.get_block_ids()
+        writable = self.connector_scheduler.coordinator.get_host_copy_ranges(rid, local, source.tokens - 1)
+        self.pending[rid] = _Import(
+            rid,
+            source,
+            tuple(ids[self.host_gid]),
+            writable,
+            tuple(ids[self.index_gid]),
+            frozenset(blocks.get_unhashed_block_ids_all_groups()[self.index_gid]),
+        )
+        request.kv_transfer_params["do_remote_prefill"] = False
+
+    def build_connector_meta(self, scheduler_output):
+        base = super().build_connector_meta(scheduler_output)
+        imports = tuple(self.pending.values())
+        self.pending.clear()
+        return _Metadata(**vars(base), imports=imports)
+
+    def start_load_kv(self, forward_context, **kwargs):
+        worker = get_memcache_worker(self._vllm_config)
+        for job in self._get_connector_metadata().imports:
+            try:
+                worker.binding.check_live()
+                torch.npu.current_stream(worker.binding.transfer.device).synchronize()
+                self.indexer.load(worker.store, job)
+                self._import_writable(worker, job)
+            except Exception:
+                logger.exception("HiSparse PD import failed for %s", job.request_id)
+                self.results.failed_recving.add(job.request_id)
+            self.results.finished_recving.add(job.request_id)
+        super().start_load_kv(forward_context, **kwargs)
+
+    def _import_writable(self, worker, job):
+        if job.writable:
+            raise RuntimeError("A writable Host range requires an explicit copy")
+
+    def get_transfer_results(self, finished_req_ids):
+        results, self.results = self.results, KVConnectorTransferResults()
+        return results
+
+    def request_finished_all_groups(self, request, block_ids):
+        self.matches.pop(request.request_id, None)
+        return super().request_finished_all_groups(request, block_ids)
