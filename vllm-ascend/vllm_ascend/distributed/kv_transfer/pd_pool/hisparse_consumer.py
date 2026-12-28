@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from time import monotonic
 
 import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
@@ -16,8 +17,15 @@ from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.hisparse.host_pool_provider import HostPageSource
 
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, layout_id
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import Format, Save, plan_saves, publish
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import (
+    Handoff,
+    decode_handoff,
+    discover_format,
+    layout_id,
+    prefix_hit,
+    schema_key,
+)
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import Format, Save, plan_saves, publish, readable
 from vllm_ascend.hisparse.connector import HiSparseConnector as AscendHiSparseConnector
 from vllm_ascend.hisparse.memcache_ipc import ReplicatedScheduler, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
@@ -116,7 +124,7 @@ class IndexerDestination:
         source = job.handoff
         for i, key in enumerate(source.indexer):
             start = i * source.index_block
-            if start >= source.tokens - 1:
+            if start >= source.import_end:
                 break
             page, offset = divmod(start, self.block)
             block_id = job.index_ids[page]
@@ -154,9 +162,11 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.tp = topology(vllm_config)
         self.model = vllm_config.model_config.model.split("/")[-1]
         _, self.hash_block = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
-        self.publish_decode = extra.get("publish_decode", True)
-        if type(self.publish_decode) is not bool:
-            raise ValueError("publish_decode must be a boolean")
+        self.publish_decode = extra.get("save_decode_cache", True)
+        self.enable_lookup = extra.get("enable_lookup", False)
+        if type(self.publish_decode) is not bool or type(self.enable_lookup) is not bool:
+            raise ValueError("save_decode_cache and enable_lookup must be booleans")
+        self.public_format = None
         self.formats = {}
         self.cursors = {}
         self.pending = {}
@@ -168,6 +178,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     def bind_kv_cache_manager(self, kv_cache_manager):
         super().bind_kv_cache_manager(kv_cache_manager)
         provider = self.connector_scheduler.coordinator.provider_block_pool.provider
+        self.provider = provider
         if isinstance(provider, ReplicatedScheduler):
             spec = provider.description
             self.expected_layout = spec["pd_layout"]
@@ -204,6 +215,15 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
                 raise ValueError("Unexpected resident layer order")
         self.indexer.register(worker.store, [view for _, view in self.main_views.values()])
         self.index_store = worker.store
+        if self.leader and self.enable_lookup:
+            key = schema_key(self.model, worker.pd_layout, self.hash_block)
+
+            def lookup(keys):
+                if keys is None:
+                    return worker.store.get(key).decode()
+                return readable(worker.store, keys)
+
+            worker.prefix_lookup = lookup
 
     def shutdown(self):
         store = getattr(self, "index_store", None)
@@ -218,7 +238,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         return self.host_gid, self.index_gid
 
     def get_kv_load_failure_policy(self, request, end_token):
-        return "fail"
+        return "fail" if (request.kv_transfer_params or {}).get("do_remote_prefill") else "recompute"
 
     def get_max_recompute_tokens(self, request):
         params = request.kv_transfer_params or {}
@@ -226,9 +246,46 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             return 0
         return 1 if params.get("hisparse_pd") else None
 
+    def _lookup(self, keys):
+        deadline = monotonic() + 1.0
+        if isinstance(self.provider, ReplicatedScheduler):
+            return self.provider.clients[0].call("lookup", keys, deadline=deadline)
+        return self.provider.worker.lookup(keys, deadline=deadline)
+
+    def _match_public(self, request, local):
+        rid = request.request_id
+        self.matches.pop(rid, None)
+        if not self.enable_lookup or request.skip_reading_external_kv or not request.block_hashes:
+            return 0, False
+        try:
+            if self.public_format is None:
+                self.public_format = discover_format(
+                    self._lookup(None), self.main.block_size, self.index_group.block_size, self.hash_block
+                )
+            fmt = self.public_format
+            if fmt is None:
+                return 0, False
+            self.formats[rid] = fmt
+            source = prefix_hit(
+                fmt,
+                self.model,
+                request.block_hashes,
+                self.hash_block,
+                request.get_max_cache_hit_length(),
+                local,
+                self._lookup,
+            )
+        except (RuntimeError, OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+            logger.warning("HiSparse public lookup failed, falling back to local prefill")
+            return 0, False
+        if source is None:
+            return 0, False
+        self.matches[rid] = (source, local)
+        return source.import_end - local, True
+
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
-            return 0, False
+            return self._match_public(request, num_computed_tokens)
         try:
             source = decode_handoff(
                 request,
@@ -248,7 +305,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.matches[request.request_id] = (source, num_computed_tokens)
         # R2's pending-import path accepts a partial last page and restores Resident
         # on completion. The worker itself performs one synchronous receive.
-        count = max(0, source.tokens - 1 - num_computed_tokens)
+        count = max(0, source.import_end - num_computed_tokens)
         return count, bool(count)
 
     def get_host_page_refs(self, request, start_page, end_page):
@@ -262,17 +319,19 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         if match is None:
             return
         source, local = match
-        request.kv_transfer_params["do_remote_prefill"] = False
+        if source.handoff_id:
+            request.kv_transfer_params["do_remote_prefill"] = False
         if not num_external_tokens:
-            self.releases.append(source)
+            if source.handoff_id:
+                self.releases.append(source)
             return
-        if local + num_external_tokens != source.tokens - 1:
+        if local + num_external_tokens != source.import_end:
             raise ValueError("Incomplete mandatory PD prefix")
         ids = blocks.get_block_ids()
         coordinator = self.connector_scheduler.coordinator
         # The Host group may have more local hits than the common prefix.
         hits = blocks.get_num_hashed_blocks_per_group()[self.host_gid]
-        end = source.tokens - 1
+        end = source.import_end
         start = min(end, max(local, hits * coordinator.host_manager.block_size))
         writable = coordinator.get_host_copy_ranges(rid, start, end)
         self.pending[rid] = _Import(
@@ -339,7 +398,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     leader = True
 
     def _release_handoff(self, source):
-        if self.leader:
+        if self.leader and source.handoff_id:
             self.handoff_releases.release(source, tuple(dict.fromkeys(source.keys)))
 
     def start_load_kv(self, forward_context, **kwargs):
@@ -394,7 +453,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         layout = binding.layout
         runs = []
         for start, end in job.writable:
-            if not 0 <= start < end <= job.handoff.tokens - 1:
+            if not 0 <= start < end <= job.handoff.import_end:
                 raise ValueError("Invalid writable Main KV interval")
             while start < end:
                 page, row = divmod(start, layout.block_size)
@@ -436,6 +495,6 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.formats.pop(request.request_id, None)
         self.cursors.pop(request.request_id, None)
         match = self.matches.pop(request.request_id, None)
-        if match:
+        if match and match[0].handoff_id:
             self.releases.append(match[0])
         return super().request_finished_all_groups(request, block_ids)

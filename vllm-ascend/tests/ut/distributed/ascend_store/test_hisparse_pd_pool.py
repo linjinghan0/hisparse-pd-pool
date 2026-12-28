@@ -176,6 +176,48 @@ class TestHiSparseProducer(unittest.TestCase):
             torch.testing.assert_close(dst[2, :7], src[4, :7])
             self.assertTrue(torch.all(dst[2, 7:] == -1))
 
+    def test_cold_replica_reuses_only_a_complete_public_prefix(self):
+        connector = object.__new__(HiSparseConnector)
+        connector.enable_lookup = True
+        connector.formats = {}
+        connector.matches = {}
+        connector.public_format = None
+        connector.hash_block = 64
+        connector.main = self.main
+        connector.model = "model"
+        connector.index_group = SimpleNamespace(block_size=128)
+        groups = {"main": [0, self.layout.family, 128], "indexer": [1, "shared_v1_hnd_kv_index", 64]}
+        request = SimpleNamespace(
+            request_id="next",
+            block_hashes=[bytes([v]) for v in range(6)],
+            kv_transfer_params=None,
+            skip_reading_external_kv=False,
+            get_max_cache_hit_length=lambda: 384,
+        )
+
+        # Fail the fourth 64-token Indexer key with every Main chunk readable.
+        def lookup(keys):
+            if keys is None:
+                return json.dumps(groups)
+            return [not key.endswith("@03") or "@group:0" in key for key in keys]
+
+        connector._lookup = lookup
+        self.assertEqual(connector.get_num_new_matched_tokens(request, 0), (128, True))
+        source, _ = connector.matches["next"]
+        self.assertEqual(source.main, (self.layout.key(0, "01"),))
+        self.assertEqual(len(source.indexer), 2)
+        self.assertEqual(source.import_end, 128)
+        self.assertFalse(source.handoff_id)
+        self.assertEqual(connector.get_kv_load_failure_policy(request, 128), "recompute")
+        self.assertEqual(connector.get_num_new_matched_tokens(request, 128), (0, False))
+        self.assertNotIn("next", connector.matches)
+        connector._lookup = lambda keys: [True] * len(keys)
+        self.assertEqual(connector.get_num_new_matched_tokens(request, 128), (256, True))
+        request.skip_reading_external_kv = True
+        self.assertEqual(connector.get_num_new_matched_tokens(request, 0), (0, False))
+        request.kv_transfer_params = {"do_remote_prefill": True}
+        self.assertEqual(connector.get_kv_load_failure_policy(request, 128), "fail")
+
     def test_decode_fills_prompt_tail_and_new_p_reads_it(self):
         request = SimpleNamespace(request_id="r", num_prompt_tokens=71, num_tokens=129, block_hashes=[b"abc"])
         fmt = Format(Family(0, self.layout.family, 128), Family(1, "index", 128))

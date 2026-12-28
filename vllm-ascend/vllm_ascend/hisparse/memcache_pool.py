@@ -255,6 +255,12 @@ class MemCacheWorker:
         self.path = None
         self.server = None
         self.pd_layout = None
+        self.prefix_lookup = None
+
+    def lookup(self, keys, *, deadline):
+        if self.rank or self.prefix_lookup is None or monotonic() >= deadline:
+            raise RuntimeError("Prefix lookup unavailable")
+        return self.prefix_lookup(keys)
 
     def describe(self, *, deadline):
         layout = self.binding.layout
@@ -275,6 +281,7 @@ class MemCacheWorker:
             self.path,
             dict(
                 describe=self.describe,
+                lookup=self.lookup,
                 reserve=scheduler.grant,
                 attach=scheduler.attach,
                 release=scheduler.release_blocks,

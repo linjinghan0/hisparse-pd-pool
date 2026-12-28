@@ -4,10 +4,12 @@
 
 from __future__ import annotations
 
+import json
 from copy import copy
 from dataclasses import replace
 from time import monotonic
 
+from vllm.logger import logger
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
@@ -17,7 +19,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix, schema_key
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
 from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, endpoint, replica_id, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
@@ -188,6 +190,21 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
         super().register_kv_caches(caches)
         info = describe(transfer, self.main, self.prefix, self.pool_gva)
+        if worker.pool.tp_rank == 0:
+            key = schema_key(worker.pool.model_name, info["layout"], worker.pool.hash_block_size)
+            # A cold D replica has no local P registration. Advertise just
+            # the group schema. No request, content key or VA is persisted.
+            try:
+                store = transfer.io.backend.store
+                encoded = json.dumps(info["groups"], sort_keys=True).encode()
+                current = store.get(key)
+                if not current:
+                    if store.put(key, encoded) != 0 and store.get(key) != encoded:
+                        logger.warning("HiSparse schema unavailable for cold prefix lookup")
+                elif current != encoded:
+                    raise ValueError("Conflicting group schema, use a new cache_prefix")
+            except RuntimeError:
+                logger.exception("HiSparse schema unavailable for cold prefix lookup")
         if self.remote:
             self.server = RankServer(
                 endpoint(self._vllm_config, worker.pool.tp_rank), {"describe": lambda *, deadline: info}

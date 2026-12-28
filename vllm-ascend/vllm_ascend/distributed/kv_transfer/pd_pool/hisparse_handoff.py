@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""TP1 P/D wire format. Never export a DVA, Host pointer or local block ID."""
+"""Replicated MLA P/D wire format. Never export a DVA, Host pointer or local block ID."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
+from math import lcm
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_keys import KeyMetadata, PoolKey, block_hash_to_str
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import Format
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL, prompt_digest
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 
@@ -56,8 +59,68 @@ class Handoff:
     index_block: int
 
     @property
+    def import_end(self):
+        # Only a mandatory PD handoff includes the replay token.
+        return self.tokens - 1 if self.handoff_id else self.tokens
+
+    @property
     def keys(self):
         return self.main + self.indexer
+
+
+def validate_groups(groups, main_block, index_block, hash_block):
+    if set(groups) != {"main", "indexer"} or {g[0] for g in groups.values()} != {0, 1}:
+        raise ValueError("Invalid HiSparse PD groups")
+    for role, (gid, family, block) in groups.items():
+        if type(gid) is not int or not isinstance(family, str):
+            raise ValueError("Invalid HiSparse family")
+        if type(block) is not int or block <= 0 or block % hash_block or not family.startswith("shared_v1_hnd_kv_"):
+            raise ValueError("Invalid HiSparse Store chunk")
+        if (role == "main" and block != main_block) or (role == "indexer" and index_block % block):
+            raise ValueError("Incompatible P/D page sizes")
+
+
+def schema_key(model, layout, hash_block):
+    # Group IDs and family fingerprints come from P's registered views.
+    return "hisparse-schema-v1-" + hashlib.sha256(repr((model, layout, hash_block)).encode()).hexdigest()
+
+
+def prefix_hit(fmt: Format, model, hashes, hash_block, limit, local, lookup):
+    """Return the longest prefix with no holes in either group."""
+    unit = lcm(fmt.main.chunk, fmt.indexer.chunk)
+    stop = min(limit, len(hashes) * hash_block) // unit * unit
+    if stop <= local:
+        return None
+
+    def keys(group):
+        return tuple(group.key(model, hashes, hash_block, end) for end in range(group.chunk, stop + 1, group.chunk))
+
+    main, indexer = keys(fmt.main), keys(fmt.indexer)
+    # Local tokens already accounted for by R2 need no external objects.
+    m0 = local // fmt.main.chunk
+    i0 = local // fmt.indexer.chunk
+    required = main[m0:] + indexer[i0:]
+    flags = lookup(required)
+    if len(flags) != len(required) or any(type(hit) is not bool for hit in flags):
+        raise ValueError("Incomplete public prefix lookup")
+    split = len(main) - m0
+    for base, group, found in ((m0, fmt.main, flags[:split]), (i0, fmt.indexer, flags[split:])):
+        if False in found:
+            stop = min(stop, (base + found.index(False)) * group.chunk)
+    stop = stop // unit * unit
+    if stop <= local:
+        return None
+    return Handoff("", stop, main[: stop // fmt.main.chunk], indexer[: stop // fmt.indexer.chunk], fmt.indexer.chunk)
+
+
+def discover_format(raw, main_block, index_block, hash_block):
+    if not raw:
+        return None
+    if len(raw) > 4096:
+        raise ValueError("Oversized Store schema")
+    groups = json.loads(raw)
+    validate_groups(groups, main_block, index_block, hash_block)
+    return Format.from_groups(groups)
 
 
 def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index_block, hash_block):
@@ -81,18 +144,13 @@ def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index
     ):
         raise ValueError("Incompatible HiSparse PD handoff")
     groups = info["groups"]
-    if set(groups) != {"main", "indexer"} or {g[0] for g in groups.values()} != {0, 1}:
-        raise ValueError("Invalid HiSparse PD groups")
+    validate_groups(groups, main.block_size, index_block, hash_block)
     families = sorted((False, group[0], group[1]) for group in groups.values())
     if hashlib.sha256(repr(families).encode()).hexdigest() != params.get("pool_pd_schema"):
         raise ValueError("Mismatched Store schema")
 
     def keys(role):
         gid, family, block = groups[role]
-        if type(block) is not int or block <= 0 or block % hash_block or not family.startswith("shared_v1_hnd_kv_"):
-            raise ValueError("Invalid HiSparse Store chunk")
-        if (role == "main" and block != main.block_size) or (role == "indexer" and index_block % block):
-            raise ValueError("Incompatible P/D page sizes")
         meta = KeyMetadata(model, 0, 0, 0, gid, cache_family=family)
         full, tail = divmod(n, block)
         result = [
