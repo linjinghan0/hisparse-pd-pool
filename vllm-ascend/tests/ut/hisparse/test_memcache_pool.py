@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Exercise the R2 ABI on CPU, including the device descriptor layout."""
+"""Exercise the R2 lifecycle and original Gather launch with distinct address spaces."""
 
 import ctypes
 import unittest
-from threading import Event
 from time import monotonic
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import torch
@@ -20,24 +19,27 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
-from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer
+from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper
 
 
 class CpuStore:
+    """Only CPU aliases are dereferenceable. GVA and DVA have unrelated values."""
+
     def __init__(self):
         self.live = {}
         self.fail_last = False
-        self.read_count = 0
         self.closed = False
 
     def batch_alloc(self, keys, sizes, *, media, leaseTtlMs):
         addresses = []
-        for key, size in zip(keys, sizes):
+        for key, size in zip(keys, sizes, strict=True):
             if self.fail_last and key == keys[-1]:
                 addresses.append(0)
-            else:
-                self.live[key] = ctypes.create_string_buffer(size)
-                addresses.append(ctypes.addressof(self.live[key]))
+                continue
+            # Deliberately include a high-bit GVA and uneven gaps between layers.
+            gva = 2**63 + 128 + len(self.live) * 0x100040
+            self.live[key] = (gva, ctypes.create_string_buffer(size))
+            addresses.append(gva)
         return addresses
 
     def batch_write_finish(self, keys, codes):
@@ -47,22 +49,21 @@ class CpuStore:
             del self.live[key]
         return [0] * len(keys)
 
-    def batch_copy(self, gvas, local, sizes, *, direct):
-        if direct != 0:
-            raise AssertionError("Expected local to global")
-        for target, source, size in zip(gvas, local, sizes):
-            ctypes.memmove(target, source, size)
-        return 0
+    def aliases(self, gva, size):
+        for base, buf in self.live.values():
+            if base <= gva and gva + size <= base + len(buf):
+                return gva - 2**63 + 0x400000, ctypes.addressof(buf) + gva - base
+        raise AssertionError("Out-of-range GVA")
 
-    def sparse_copy(self, src, dst, sizes, count, stream):
-        n = ctypes.c_int32.from_address(count).value
-        self.read_count += n
-        for a, b, size in zip(
-            (ctypes.c_uint64 * n).from_address(src),
-            (ctypes.c_uint64 * n).from_address(dst),
-            (ctypes.c_int32 * n).from_address(sizes),
-        ):
-            ctypes.memmove(b, a, size)
+    def batch_copy(self, gvas, local, sizes, *, direct):
+        for gva, ptr, size in zip(gvas, local, sizes, strict=True):
+            _, host = self.aliases(gva, size)
+            if direct == 0:
+                ctypes.memmove(host, ptr, size)
+            elif direct == 1:
+                ctypes.memmove(ptr, host, size)
+            else:
+                raise AssertionError("Unexpected copy direction")
         return 0
 
     def close(self):
@@ -84,98 +85,137 @@ class TestMemCachePool(unittest.TestCase):
         self.addCleanup(device.stop)
         self.store = CpuStore()
         self.transfer = MemCacheTransfer(self.store, torch.device("cpu"))
-        self.pool = MemCacheBinding(self.transfer, 8, 4, {"l0": 8, "l1": 4})
-        self.worker = MemCacheWorker("test", self.pool, 384, self.stream.synchronize)
+        self.pool = MemCacheBinding(self.transfer, 8, 4, {"l0": 8, "l1": 656})
+        self.size = (8 + 656) * 8 * 4
+        self.worker = MemCacheWorker("test", self.pool, self.size, self.stream.synchronize, self.store.aliases)
         self.addCleanup(self.worker.close)
-        self.worker.bind(384)
+
+    def bind(self):
+        self.worker.bind(self.size)
         self.scheduler = MemCacheScheduler(self.worker)
 
     def reserve(self, blocks=(2, 5), generation=1):
         self.assertIs(self.scheduler.reserve_blocks(blocks, generation, deadline()), Result.MAPPED)
 
-    def write(self, name, row, values):
-        address = self.pool.row_addresses(name, np.array([row]), len(values), 4, writing=True)
-        source = torch.tensor(values, dtype=torch.int64 if name == "l0" else torch.int32)
-        self.transfer.copy(
-            torch.tensor([source.data_ptr()]), torch.from_numpy(address), torch.tensor([source.nbytes]), to_host=True
-        )
+    def copy(self, name, row, tensor, *, write):
+        address = self.pool.row_addresses(name, np.array([row]), len(tensor), 4, writing=write)
+        local = torch.tensor([tensor.data_ptr()])
+        global_ptr = torch.from_numpy(address)
+        src, dst = (local, global_ptr) if write else (global_ptr, local)
+        self.transfer.copy(src, dst, torch.tensor([tensor.nbytes]), to_host=write)
 
-    def test_page_restore_mirror_and_cow(self):
+    def test_zero_copy_mirror_restore_and_cow(self):
+        self.bind()
         self.reserve()
-        self.write("l0", 8, [10, 11, 12, 13])
-        self.write("l1", 8, [20, 21, 22, 23])
-        self.write("l1", 9, [42])
+        self.assertIs(self.worker.bind(self.size), self.pool)
+        self.assertEqual(len(self.store.live), 2)
+        for name, width in self.pool.widths.items():
+            layer = self.pool.layers[name]
+            host = layer.host_view(torch.int8)
+            self.assertEqual(host.data_ptr(), layer.host_address)
+            self.assertEqual(host._hisparse_registration.address_of(host[9:]), layer.device_ptr + 9 * width)
+            self.assertEqual(host.shape, (32, width))
+            self.copy(name, 8, torch.full((4, width), 3, dtype=torch.int8), write=True)
+            self.copy(name, 9, torch.full((1, width), 42, dtype=torch.int8), write=True)
+            self.assertEqual(host[8:12, -1].tolist(), [3, 42, 3, 3])
         event = Mock()
         self.pool.copy_blocks([SimpleNamespace(src_block_id=2, dst_block_id=5)], event)
         event.synchronize.assert_called_once()
-        self.write("l1", 8, [90])
-        for name, dtype, expected in [("l0", torch.int64, [10, 11, 12, 13]), ("l1", torch.int32, [20, 42, 22, 23])]:
-            target = torch.empty(4, dtype=dtype)
-            src = self.pool.row_addresses(name, np.array([20]), 4, 4)
-            self.transfer.copy(
-                torch.from_numpy(src), torch.tensor([target.data_ptr()]), torch.tensor([target.nbytes]), to_host=False
-            )
-            self.assertEqual(target.tolist(), expected)
+        for name, width in self.pool.widths.items():
+            self.copy(name, 9, torch.full((1, width), 9, dtype=torch.int8), write=True)
+            target = torch.empty((4, width), dtype=torch.int8)
+            self.copy(name, 20, target, write=False)
+            self.assertEqual(target[:, -1].tolist(), [3, 42, 3, 3])
 
-    def test_gather_masks_counts_and_block_gaps(self):
+    def test_native_gather_uses_dva_and_original_plans(self):
+        from vllm_ascend.hisparse import cache_ops
+
+        self.bind()
         self.reserve()
-        self.write("l1", 8, [10, 11, 12, 13])
-        self.write("l1", 20, [20, 21, 22, 23])
-        runtime = SimpleNamespace(row_width=1, kv_dtype=torch.int32, hot=SimpleNamespace(block_size=4), rows_per_unit=1)
-        layer = self.pool.layer("l1", runtime)
-        backing = torch.full((2, 6, 1), -1, dtype=torch.int32)
-        hot = backing[:, :4]
-        src = torch.tensor([[9, 22, 99], [80, 99, 99]], dtype=torch.int32)
-        dst = torch.tensor([[5, 1, 0], [2, 3, 4]], dtype=torch.int32)
-        layer.gather(hot, src, dst, torch.tensor([2, 0]), None, None, None, 0)
-        self.assertEqual(backing.flatten().tolist(), [-1, 22, -1, -1, -1, -1, -1, 11, -1, -1, -1, -1])
-        attention = torch.empty_like(src)
-        hot.fill_(-1)
-        layer.gather(hot, src, dst, None, torch.tensor([[1, 0, 0], [1, 1, 1]]), torch.tensor([0, -1]), attention, 6)
-        self.assertEqual(self.store.read_count, 3)
-        self.assertEqual(attention.tolist(), [[7, 1, 0], [-1, -1, -1]])
-        self.assertEqual(hot[1, 1].item(), 11)
-        self.assertEqual(hot[0, 1].item(), -1)
+        layer = self.pool.layers["l1"]
+        host = layer.host_view(torch.int8)
+        hot = torch.zeros((2, 6, 656), dtype=torch.int8)[:, :4]
+        src = torch.tensor([[9, 22, -1]], dtype=torch.int32)
+        dst = torch.tensor([[5, 1, -1]], dtype=torch.int32)
+        counts = torch.tensor([2], dtype=torch.int32)
+        mask = torch.tensor([[1, 0, 0]], dtype=torch.bool)
+        kernel = MagicMock()
+        with (
+            patch.object(cache_ops, "_check_packed_cache"),
+            patch.object(cache_ops, "gather_rows_kernel", kernel),
+            patch.object(cache_ops.triton, "next_power_of_2", return_value=1024),
+            patch.object(torch.Tensor, "cpu", side_effect=AssertionError("Plan returned to CPU")),
+            patch.object(self.store, "batch_copy", side_effect=AssertionError("Gather used Store DMA")),
+        ):
+            for view in (host, None):
+                with self.subTest(cpu_alias=view is not None):
+                    if view is not None:
+                        ops = cache_ops.HiSparseNPUOps(view._hisparse_registration)
+                    else:
+                        layer.host_address = None
+                        self.assertIsNone(layer.host_view(torch.int8))
+                        ops = cache_ops.HiSparseNPUOps(None, address_layer=layer)
+                    ops.hisparse_gather_compact(view, hot, src, dst, counts)
+                    ops.hisparse_gather_plan(view, hot, src, dst, mask)
+                    compact, masked = kernel.__getitem__.return_value.call_args_list[-2:]
+                    self.assertIs(compact.args[4], counts)
+                    self.assertIs(masked.args[5], mask)
+                    self.assertEqual(compact.kwargs["PARALLEL_COLUMNS"], 3)
+                    self.assertEqual(masked.kwargs["PARALLEL_COLUMNS"], 0)
+                    for call in (compact, masked):
+                        self.assertEqual(call.args[0], self.store.aliases(layer.gva, 1)[0])
+                        self.assertIs(call.args[2], src)
+                        self.assertIs(call.args[3], dst)
+                        self.assertEqual(call.kwargs["HOST_ROWS"], 32)
+                        self.assertEqual(call.kwargs["ROW_BYTES"], 656)
+                        self.assertEqual(call.kwargs["HOT_STRIDE_BYTES"], 6 * 656)
 
-    def test_partial_rollback_and_generation_reuse(self):
+    def test_missing_device_map_rejects_whole_allocation(self):
+        self.worker.mapper = Mock(side_effect=[(0x1000, None), RuntimeError("unmapped")])
+        with self.assertRaisesRegex(RuntimeError, "unmapped"):
+            self.worker.bind(self.size)
+        self.assertFalse(self.store.live)
+        self.assertFalse(self.pool.layers)
+
+    def test_mapper_rejects_broken_device_span_and_never_fakes_host_alias(self):
+        mapper = MemFabricMapper.__new__(MemFabricMapper)
+        with (
+            patch.object(mapper, "_lookup", side_effect=[4096, 4096 + 656]),
+            self.assertRaisesRegex(RuntimeError, "device mapping"),
+        ):
+            mapper(1000, 656)
+        with patch.object(mapper, "_lookup", side_effect=[4096, 4096 + 655, 0]):
+            self.assertEqual(mapper(1000, 656), (4096, None))
+
+    def test_partial_or_overlapping_layer_allocation_rolls_back(self):
         self.store.fail_last = True
-        self.assertIs(self.scheduler.reserve_blocks((1, 2), 1, deadline()), Result.NO_CAPACITY)
-        self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
-        self.assertEqual(len(self.store.live), 1)
+        with self.assertRaises(MemoryError):
+            self.worker.bind(self.size)
+        self.assertFalse(self.store.live)
         self.store.fail_last = False
-        self.reserve((1,), 2)
-        self.scheduler.abort_reservation(2, may_be_live=False, deadline=deadline())
-        self.reserve((1,), 3)
-        self.scheduler.release_blocks(((1, 2), (0, 0)), deadline=deadline())
-        self.assertEqual(self.pool.pages[1].generation, 3)
-        self.scheduler.release_blocks(((1, 3), (1, 3)), deadline=deadline())
-        self.scheduler.release_blocks(((1, 3),), deadline=deadline())
-        self.assertEqual(set(self.pool.pages), {0})
-        self.assertEqual(len(self.store.live), 1)
+        self.worker.mapper = lambda addr, size: (0x400000, None)
+        with self.assertRaisesRegex(ValueError, "Overlapping"):
+            self.worker.bind(self.size)
+        self.assertFalse(self.store.live)
 
-    def test_late_grant_cannot_replace_mapping(self):
-        unblock = Event()
-        allocate = self.store.batch_alloc
-
-        def slow(*args, **kwargs):
-            unblock.wait(3)
-            return allocate(*args, **kwargs)
-
-        with patch.object(self.store, "batch_alloc", slow):
-            try:
-                self.assertIs(self.scheduler.reserve_blocks((2,), 1, monotonic() + 0.02), Result.RETRY)
-                self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
-                self.assertNotIn(2, self.pool.pages)
-            finally:
-                unblock.set()
+    def test_generation_reuse_keeps_layer_mapping(self):
+        self.bind()
+        self.reserve((2,), 1)
+        self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
         self.reserve((2,), 2)
-        self.assertEqual(self.pool.pages[2].generation, 2)
+        self.scheduler.release_blocks(((2, 1), (0, 0)), deadline=deadline())
+        self.assertEqual(self.pool.generations[2], 2)
+        self.scheduler.release_blocks(((2, 2), (2, 2)), deadline=deadline())
+        self.assertEqual(self.pool.generations, {0: 0})
         self.assertEqual(len(self.store.live), 2)
+        with self.assertRaises(RuntimeError):
+            self.pool.row_addresses("l1", np.array([8]), 1, 4)
 
-    def test_live_abort_quarantines_and_drains(self):
+    def test_live_abort_and_shutdown(self):
+        self.bind()
         self.reserve()
+        layer = self.pool.layers["l0"]
         self.scheduler.abort_reservation(1, may_be_live=True, deadline=deadline())
-        self.assertEqual(len(self.store.live), 3)
         with self.assertRaises(RuntimeError):
             self.scheduler.reserve_blocks((3,), 2, deadline())
         self.worker.close()
@@ -183,41 +223,46 @@ class TestMemCachePool(unittest.TestCase):
         self.stream.synchronize.assert_called_once()
         self.assertTrue(self.store.closed)
         self.assertFalse(self.store.live)
+        with self.assertRaises(RuntimeError):
+            _ = layer.device_ptr
 
     def test_invalid_runs_expiry_and_high_address_bit(self):
+        self.bind()
         self.reserve()
         for row, count in [(11, 2), (9, 0), (-1, 1), (4, 1)]:
             with self.subTest(row=row), self.assertRaises(RuntimeError):
                 self.pool.row_addresses("l0", np.array([row]), count, 4)
-        with (
-            patch("vllm_ascend.hisparse.memcache_pool.monotonic", return_value=float("inf")),
-            self.assertRaises(RuntimeError),
-        ):
+        layer = self.pool.layers["l1"]
+        src = self.pool.row_addresses("l1", np.array([9]), 1, 4)
+        self.assertEqual(src.view(np.uint64).item(), layer.gva + 9 * 656)
+        self.pool.deadline = 0
+        with self.assertRaises(RuntimeError):
+            _ = layer.device_ptr
+        with self.assertRaises(RuntimeError):
             self.pool.row_addresses("l0", np.array([8]), 1, 4)
-        with patch.object(self.store, "batch_alloc", return_value=[2**63 + 16]):
-            self.reserve((3,), 2)
-        self.assertEqual(self.pool.row_addresses("l1", np.array([13]), 1, 4).view(np.uint64).item(), 2**63 + 52)
-        del self.pool.pages[3]
 
-    def test_failed_submission_drains_and_stops_reuse(self):
+    def test_failed_submission_stops_reuse(self):
+        self.bind()
         self.reserve()
         ptr = torch.tensor([16])
-        with patch.object(self.store, "sparse_copy", return_value=7), self.assertRaisesRegex(RuntimeError, "failed"):
+        with patch.object(self.store, "batch_copy", return_value=7), self.assertRaisesRegex(RuntimeError, "failed"):
             self.transfer.copy(ptr, ptr, ptr, to_host=False)
         self.stream.synchronize.assert_called_once()
         with self.assertRaises(RuntimeError):
             self.scheduler.reserve_blocks((1,), 2, deadline())
 
     def test_deadline_and_duplicate_reservations(self):
+        self.bind()
         self.assertIs(self.scheduler.reserve_blocks((3,), 1, monotonic() - 1), Result.RETRY)
         self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
         self.reserve((3,), 2)
         for ids, gen in [((3,), 3), ((4, 4), 4), ((0,), 5), ((8,), 6), ((1,), 2)]:
             with self.subTest(ids=ids), self.assertRaises(ValueError):
-                self.scheduler.reserve_blocks(ids, gen, deadline())
-        self.assertEqual(set(self.pool.pages), {0, 3})
+                self.scheduler.reserve_blocks(ids, gen, deadline=deadline())
+        self.assertEqual(self.pool.generations, {0: 0, 3: 2})
 
     def test_reject_unsupported_layout_and_dma(self):
+        self.bind()
         with self.assertRaises(ValueError):
             self.worker.bind(128)
         runtime = SimpleNamespace(row_width=1, kv_dtype=torch.int32, hot=SimpleNamespace(block_size=4), rows_per_unit=1)
@@ -226,4 +271,3 @@ class TestMemCachePool(unittest.TestCase):
         for size in (0, -1, 2**31):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 self.transfer.copy(torch.tensor([16]), torch.tensor([32]), torch.tensor([size]), to_host=False)
-        self.assertEqual(self.store.read_count, 0)

@@ -3,5 +3,6 @@ entries:
   - category: feature
     text: >-
       HiSparse users testing the vLLM R2 provider API on a single Ascend A3
-      worker can select `ascend_memcache` in eager mode to store KV in
-      MemCache DRAM. The default Host tensor path is unchanged.
+      worker can select `ascend_memcache` in eager mode to use the existing
+      Gather kernel with MemCache DRAM. The worker reserves one contiguous
+      object per layer. The default Host tensor path is unchanged.

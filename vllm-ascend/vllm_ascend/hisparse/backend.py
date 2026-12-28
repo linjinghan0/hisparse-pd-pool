@@ -232,7 +232,15 @@ class AscendHiSparseBackend(HiSparseBackend):
         return create_memcache_provider(vllm_config, kv_cache_config, is_worker=is_worker)
 
     def bind_host_addresses(self, runtime, layer_name, binding, kv_caches):
-        return self._create_cache_ops(runtime, binding.layer(layer_name, runtime))
+        layer = binding.layer(layer_name, runtime)
+        host = layer.host_view(runtime.kv_dtype)
+        if host is not None:
+            # R2 still owns the address binding for bulk DMA. Give its ordinary
+            # runtime a zero-copy view only when HYBM supplied a real CPU alias.
+            runtime.bind_host_cache(host, registered_host_pool=host)
+            return runtime.cache_ops
+        # Device-only mappings use the same Gather launch with an explicit base.
+        return self._create_cache_ops(runtime, layer)
 
     def transfer_host_rows(self, binding, src, dst, sizes, *, to_host):
         binding.transfer.copy(src, dst, sizes, to_host=to_host)

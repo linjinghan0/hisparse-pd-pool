@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse NPU cache operations and fixed resolver workspaces.
 
-The tensor path keeps decode planning and payload copies on the NPU during
-ACL graph replay. The experimental address path packs descriptors eagerly.
+Both registered tensors and device-only layer mappings use the original
+Gather kernel. No host-side expansion of the resolver's row plan is needed.
 """
 
 from __future__ import annotations
@@ -365,7 +365,8 @@ class HiSparseNPUOps:
     ) -> None:
         row_bytes, block_size, hot_rows, hot_stride = self._layout(host_cache, hot_cache)
         device = hot_cache.device
-        if self.address_layer is None and self.host_mapping.device != device:
+        mapping = self.host_mapping if self.address_layer is None else self.address_layer
+        if mapping is None or mapping.device != device:
             raise ValueError("HiSparse host registration must belong to the cache device")
         _check_tensor(source, "source", device, (torch.int32,), ndim=2)
         _check_tensor(destination, "destination", device, (torch.int32,), shape=source.shape)
@@ -384,15 +385,18 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
-        if self.address_layer is not None:
-            self.address_layer.gather(hot_cache, source, destination, counts, mask, state, attention, attention_block)
-            return
+        if self.address_layer is None:
+            host_address = mapping.address_of(host_cache)
+            host_rows = host_cache.size(0)
+        else:
+            host_address = self.address_layer.device_ptr
+            host_rows = self.address_layer.rows
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
         is_prefill = counts is None and state is None and attention is None
         parallel_columns = min(topk, 128) if counts is not None else 0
         gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
-            self.host_mapping.address_of(host_cache),
+            host_address,
             hot_cache.view(torch.uint8),
             source,
             destination,
@@ -400,7 +404,7 @@ class HiSparseNPUOps:
             mask if mask is not None else source,
             attention if attention is not None else source,
             state if state is not None else source,
-            HOST_ROWS=host_cache.size(0),
+            HOST_ROWS=host_rows,
             HOT_ROWS=0 if is_prefill else hot_rows,
             ROW_BYTES=row_bytes,
             HOT_BLOCK=block_size,
