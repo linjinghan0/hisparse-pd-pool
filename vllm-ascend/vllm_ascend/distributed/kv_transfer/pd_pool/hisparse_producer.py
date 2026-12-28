@@ -137,16 +137,25 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         # the worker registers its groups. Leave the engine's config untouched.
         config = copy(vllm_config)
         config.kv_transfer_config = copy(transfer)
-        config.kv_transfer_config.kv_connector_extra_config = dict(extra, cache_prefix=format_prefix(prefix))
+        config.kv_transfer_config.kv_connector_extra_config = dict(
+            extra, cache_prefix=format_prefix(prefix, self.pool_gva)
+        )
         super().__init__(config, role, kv_cache_config)
 
     def register_kv_caches(self, caches):
         worker = self._get_worker()
+        # Some runners omit the singleton KV-head dimension. This is a view,
+        # including when adjacent kernel pages have an allocator gap.
+        caches = {
+            name: tuple(t.unsqueeze(2) if t.ndim == 3 else t for t in worker.pool._as_cache_tuple(value))
+            for name, value in caches.items()
+        }
         for name in self.main.layers:
-            parts = worker.pool._as_cache_tuple(caches[name])
+            parts = caches[name]
             if (
                 len(parts) != 1
                 or parts[0].ndim != 4
+                or parts[0].shape[2] != 1
                 or parts[0].shape[-1] * parts[0].element_size() != self.main.row_bytes
             ):
                 raise ValueError("HiSparse PD requires one packed Main KV tensor per layer")
@@ -155,7 +164,7 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
             raise RuntimeError("HiSparse PD caches are already registered")
         transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
         super().register_kv_caches(caches)
-        _PRODUCER_FORMATS[self.instance] = describe(transfer, self.main, self.prefix)
+        _PRODUCER_FORMATS[self.instance] = describe(transfer, self.main, self.prefix, self.pool_gva)
 
     def wait_for_save(self):
         worker = self._get_worker()

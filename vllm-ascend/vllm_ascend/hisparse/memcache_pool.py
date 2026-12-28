@@ -19,7 +19,7 @@ import torch
 from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation, HostViewProvider
 
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
-from vllm_ascend.hisparse.memcache_refs import PublishedPages, page_ref
+from vllm_ascend.hisparse.memcache_refs import PublishedPages, PublishedPageUnavailable, page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
 
 # Private writes remain unpublished. Limit a smoke-test session to the earliest
@@ -279,7 +279,13 @@ class MemCacheWorker:
         if any(page_ref(key) != ref for key, ref in zip(keys, candidates.values(), strict=True)):
             raise ValueError("Mismatched published KV version")
         # Protect the prefix before allocating private slots under memory pressure.
-        self.reads.acquire(keys)
+        try:
+            self.reads.acquire(keys)
+        except PublishedPageUnavailable:
+            # Soft pins can be evicted. R2 may still admit a private import,
+            # whose mandatory keyed read reports a miss via failed_recving.
+            # Never acknowledge a view without a successful read hold.
+            return self.allocate(ids, generation)
         private = {}
         try:
             size = self.binding.object_bytes
@@ -291,17 +297,18 @@ class MemCacheWorker:
             remaining = tuple(i for i in ids if i not in candidates)
             if remaining:
                 private = self.allocate(remaining, generation)
-                if private is None:
-                    self.reads.release(keys)
-                    return None
-                raw.update({i: (b.key, generation, b.gva, b.dva) for i, b in private.items()})
-            return self.binding.place(raw, candidates)
+                if private is not None:
+                    raw.update({i: (b.key, generation, b.gva, b.dva) for i, b in private.items()})
+            if private is not None:
+                return self.binding.place(raw, candidates)
         except BaseException:
             try:
                 self.discard([b.key for b in (private or {}).values()])
             finally:
                 self.reads.release(keys)
             raise
+        self.reads.release(keys)
+        return None
 
     def retire(self, blocks):
         borrowed = [b.key for b in blocks if b.borrowed]
@@ -381,7 +388,9 @@ class MemCacheScheduler(HostViewProvider):
         if not candidates.keys() <= set(block_ids):
             raise ValueError("Unexpected Host view candidate")
         result = self._reserve(block_ids, generation, deadline, dict(candidates))
-        return dict(candidates) if result is HostPoolReservation.MAPPED else result
+        if result is not HostPoolReservation.MAPPED:
+            return result
+        return {i: ref for i, ref in candidates.items() if self.worker.binding.blocks[i].borrowed}
 
     def _reserve(self, block_ids, generation, deadline, candidates):
         worker = self.worker

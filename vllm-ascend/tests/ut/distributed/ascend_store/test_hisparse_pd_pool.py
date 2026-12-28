@@ -1,12 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+import ctypes
 import hashlib
 import json
 import unittest
+from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import numpy as np
 import torch
+
+try:
+    from vllm.v1.hisparse.host_pool_provider import HostPageRef
+except ModuleNotFoundError as exc:
+    if exc.name != "vllm.v1.hisparse.host_pool_provider":
+        raise
+    raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
+
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -27,6 +38,9 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import (
     _main_layout,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL
+from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
+from vllm_ascend.hisparse.memcache_refs import page_ref
+from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer
 
 from .test_shared_io import MemoryBackend
 
@@ -114,7 +128,7 @@ class TestHiSparseProducer(unittest.TestCase):
         target = [torch.full_like(t, -1) for t in parts]
         dest = IndexerDestination(SimpleNamespace(block_size=128, kv_cache_specs={name: self.spec}), {name: target}, {})
         layouts = [(0, self.layout, False), (1, indexer, False)]
-        info = describe(SimpleNamespace(prefix_layouts=lambda: layouts), self.main, "model")
+        info = describe(SimpleNamespace(prefix_layouts=lambda: layouts), self.main, "model", self.io.pool_gva)
         info.update(prompt="tail", model="model", hash_block=128)
         families = [(False, g, layout.family) for g, layout, _ in layouts]
         params = dict(
@@ -130,13 +144,18 @@ class TestHiSparseProducer(unittest.TestCase):
         )
         kwargs = dict(
             model="model",
-            expected_layout=layout_id("model", self.main, dest.signature),
+            expected_layout=layout_id("model", self.main, dest.signature, self.io.pool_gva),
             main=self.main,
             index_block=128,
             hash_block=128,
         )
         with patch("vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff.prompt_digest", return_value="tail"):
             source = decode_handoff(request, **kwargs)
+            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                decode_handoff(
+                    request,
+                    **dict(kwargs, expected_layout=layout_id("model", self.main, dest.signature, self.io.pool_gva + 1)),
+                )
             request.kv_transfer_params["pool_pd_schema"] = "wrong"
             with self.assertRaisesRegex(ValueError, "schema"):
                 decode_handoff(request, **kwargs)
@@ -237,3 +256,87 @@ class TestHiSparseProducer(unittest.TestCase):
         self.assertEqual(results.finished_recving, {"req"})
         self.assertEqual(results.failed_recving, {"req"})
         self.assertEqual(connector.get_transfer_results(set()).finished_recving, set())
+
+    def test_producer_to_borrowed_page_and_native_row_address(self):
+        session = self.io.begin(self.plans, writing=True)
+        for name in self.main.layers:
+            self.send(session, name)
+        self.io.finish(session)
+        key = session.plans[0].key
+        handoff = Handoff("wire", 129, (key,), (), 128)
+        self.assertEqual(self.store.soft_pin_add([key], 5000), [0])
+        # A real host address backs the mock Store. Device VA is deliberately
+        # distinct. Check the address equation without dereferencing the DVA.
+        (info,) = self.store.batch_get_key_info([key])
+        info.type_list = lambda: [1]
+        self.store.batch_get_key_info = Mock(return_value=[info])
+        self.store.close = Mock()
+        origin = self.io.pool_gva
+        binding = MemCacheBinding(
+            MemCacheTransfer(self.store, torch.device("cpu")),
+            8,
+            128,
+            dict.fromkeys(self.main.layers, 656),
+            dram_pool_gva=origin,
+            mapper=lambda gva, size: 0x100000 + gva - origin,
+        )
+        worker = MemCacheWorker("local", binding, 1, Mock())
+        self.addCleanup(worker.close)
+        # The pre-existing null block is intentionally beyond the imported page.
+        off = self.main.object_bytes * 3
+        binding.install(binding.place({0: ("null", 0, origin + off, binding.base + off)}))
+        binding.deadline = monotonic() + 30
+        provider = MemCacheScheduler(worker)
+        candidates: dict[int, HostPageRef] = {5: page_ref(key)}
+        with patch.object(self.store, "batch_alloc", side_effect=AssertionError("unexpected private copy")):
+            self.assertEqual(
+                provider.reserve_blocks_with_views((5,), 1, binding.deadline, candidates=candidates), candidates
+            )
+        HandoffReleases(self.store).release(handoff, handoff.keys)
+        self.assertFalse(self.store.soft_pins)
+        self.assertIn(key, self.store.leases)
+        with self.assertRaisesRegex(RuntimeError, "borrowed"):
+            binding.validate_write(np.array([5]))
+        (page,) = binding.page_ids([5])
+        for index, (name, (rows,)) in enumerate(self.caches.items()):
+            for row in (0, 63, 64, 127):
+                gva = int(binding.resolve_rows(name, np.array([5 * 128 + row]), 1)[0])
+                dva = binding.layers[name].device_ptr + (page * 128 + row) * 656
+                self.assertEqual(dva, binding.mapper(gva, 656))
+                self.assertEqual(gva, session.gvas[0] + index * 128 * 656 + row * 656)
+                self.assertEqual(ctypes.string_at(gva, 656), rows[2 + row // 64, row % 64].numpy().tobytes())
+        provider.release_blocks(((5, 1),), deadline=binding.deadline)
+        self.assertNotIn(key, self.store.leases)
+        self.assertIn(key, self.store.readable)
+
+    def test_indexer_registration_unwinds_and_deduplicates(self):
+        group = SimpleNamespace(block_size=128, kv_cache_specs={"idx": self.spec})
+        k = torch.empty((4, 128, 8))
+        scale = torch.empty((4, 128, 1))
+        target = IndexerDestination(group, {"idx": [k, k.view_as(k), scale]}, {})
+        store = Mock()
+        store.register_buffer.side_effect = [0, -1]
+        store.unregister_buffer.return_value = 0
+        with self.assertRaisesRegex(RuntimeError, "registration"):
+            target.register(store)
+        self.assertEqual(store.register_buffer.call_count, 2)
+        store.unregister_buffer.assert_called_once_with(k.data_ptr(), k.nbytes)
+        self.assertFalse(target.regions)
+
+    def test_local_host_prefix_is_not_overwritten(self):
+        connector = object.__new__(HiSparseConnector)
+        source = Handoff("id", 257, ("main", "next"), ("index",), 128)
+        connector.matches = {"r": (source, 0)}
+        connector.connector_scheduler = Mock(requests={})
+        coordinator = connector.connector_scheduler.coordinator
+        coordinator.host_manager.block_size = 128
+        coordinator.get_host_copy_ranges.return_value = ()
+        connector.host_gid, connector.index_gid = 0, 1
+        connector.pending = {}
+        blocks = Mock()
+        blocks.get_block_ids.return_value = ([2, 3], [4, 5])
+        blocks.get_num_hashed_blocks_per_group.return_value = (1, 0)
+        blocks.get_unhashed_block_ids_all_groups.return_value = ([3], [4, 5])
+        connector.update_state_after_alloc(SimpleNamespace(request_id="r", kv_transfer_params={}), blocks, 256)
+        coordinator.get_host_copy_ranges.assert_called_once_with("r", 128, 256)
+        self.assertEqual(connector.pending["r"].index_destinations, {4, 5})

@@ -13,17 +13,19 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCO
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 
 
-def format_prefix(prefix):
+def format_prefix(prefix, pool_gva):
     if not isinstance(prefix, str) or not prefix:
         raise ValueError("HiSparse PD requires a cache_prefix identifying the model and weights")
-    return "hisparse-pd-v1/" + prefix
+    # An epoch must never reuse objects padded for another pool origin.
+    origin = hashlib.sha256(str(pool_gva).encode()).hexdigest()[:16]
+    return f"hisparse-pd-v1/{origin}/{prefix}"
 
 
-def layout_id(prefix, main, indexer):
-    return hashlib.sha256(repr((format_prefix(prefix), main, indexer)).encode()).hexdigest()
+def layout_id(prefix, main, indexer, pool_gva):
+    return hashlib.sha256(repr((format_prefix(prefix, pool_gva), main, indexer)).encode()).hexdigest()
 
 
-def describe(transfer, main, prefix):
+def describe(transfer, main, prefix, pool_gva):
     """Serialize the immutable layout once, after device tensor registration."""
     groups = {}
     indexer = ()
@@ -42,7 +44,7 @@ def describe(transfer, main, prefix):
         groups[role] = [gid, layout.family, layout.chunk_size]
     if set(groups) != {"main", "indexer"}:
         raise ValueError("HiSparse PD needs Main KV and Indexer")
-    return dict(version=1, layout=layout_id(prefix, main, indexer), groups=groups)
+    return dict(version=1, layout=layout_id(prefix, main, indexer, pool_gva), groups=groups)
 
 
 @dataclass(frozen=True)

@@ -205,6 +205,16 @@ class TestMemCachePool(unittest.TestCase):
         self.store.batch_remove_lease.assert_called_once_with(["pub"])
         self.assertIn("pub", self.store.live)
 
+    def test_evicted_soft_pin_never_acknowledges_a_view(self):
+        ref = self.published()
+        self.store.batch_add_lease.return_value = [-3102]
+        grant = self.scheduler.reserve_blocks_with_views((2,), 1, deadline(), candidates={2: ref})
+        self.assertEqual(grant, {})
+        self.assertFalse(self.pool.blocks[2].borrowed)
+        self.assertNotEqual(self.pool.blocks[2].key, "pub")
+        self.assertFalse(self.worker.reads.counts)
+        self.store.batch_remove_lease.assert_not_called()
+
     def test_view_and_private_reservation_roll_back_together(self):
         ref = self.published()
         self.store.fail_last = True

@@ -16,6 +16,10 @@ def page_ref(key: str) -> HostPageRef:
     return HostPageRef(encoded, sha256(b"hisparse-pd-v1/" + encoded).digest())
 
 
+class PublishedPageUnavailable(RuntimeError):
+    """At least one published page could not be protected for a direct read."""
+
+
 class PublishedPages:
     """MemCache read holds are per client/key. Share one across local borrowers."""
 
@@ -32,7 +36,7 @@ class PublishedPages:
                 statuses = self.store.batch_add_lease(new, self.ttl_ms)
                 if statuses is None or len(statuses) != len(new) or any(statuses):
                     self._release([k for k, code in zip(new, statuses or (), strict=False) if code == 0])
-                    raise RuntimeError("Failed to protect all published KV objects")
+                    raise PublishedPageUnavailable("Failed to protect all published KV objects")
             self.counts.update(keys)
 
     def _release(self, keys):

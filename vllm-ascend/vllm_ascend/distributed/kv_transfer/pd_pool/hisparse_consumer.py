@@ -65,6 +65,31 @@ class IndexerDestination:
                 raise ValueError("Missing Indexer components")
             signature.append((name, tuple(components)))
         self.signature = tuple(signature)
+        self.regions = {}
+
+    def register(self, store):
+        """Register each backing storage once, including aliased K/scale views."""
+        try:
+            for part in self.parts:
+                storage = part.untyped_storage()
+                address, size = storage.data_ptr(), storage.nbytes()
+                if address in self.regions:
+                    continue
+                if store.register_buffer(address, size) != 0:
+                    raise RuntimeError("Indexer registration failed")
+                self.regions[address] = size
+        except Exception:
+            self.unregister(store)
+            raise
+
+    def unregister(self, store):
+        while self.regions:
+            address, size = self.regions.popitem()
+            try:
+                if store.unregister_buffer(address, size) != 0:
+                    logger.error("Indexer buffer release failed")
+            except Exception:
+                logger.exception("Indexer buffer release failed")
 
     def load(self, store, job: _Import):
         keys, addresses, sizes = [], [], []
@@ -136,7 +161,20 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.indexer = IndexerDestination(
             self.index_group, kv_caches, self._vllm_config.compilation_config.static_forward_context
         )
-        worker.pd_layout = layout_id(self.prefix, worker.binding.layout, self.indexer.signature)
+        worker.pd_layout = layout_id(
+            self.prefix, worker.binding.layout, self.indexer.signature, worker.binding.pool_gva
+        )
+        self.indexer.register(worker.store)
+        self.index_store = worker.store
+
+    def shutdown(self):
+        store = getattr(self, "index_store", None)
+        try:
+            if store is not None:
+                self.index_store = None
+                self.indexer.unregister(store)
+        finally:
+            super().shutdown()
 
     def get_loaded_kv_cache_group_ids(self, request):
         return self.host_gid, self.index_gid
@@ -145,20 +183,30 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         return "fail"
 
     def get_max_recompute_tokens(self, request):
-        return 1 if (request.kv_transfer_params or {}).get("hisparse_pd") else None
+        params = request.kv_transfer_params or {}
+        if params.get("do_remote_prefill") and request.request_id not in self.matches:
+            return 0
+        return 1 if params.get("hisparse_pd") else None
 
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
             return 0, False
         worker = get_memcache_worker(self._vllm_config)
-        source = decode_handoff(
-            request,
-            model=self.model,
-            expected_layout=worker.pd_layout,
-            main=worker.binding.layout,
-            index_block=self.index_group.block_size,
-            hash_block=self.hash_block,
-        )
+        try:
+            source = decode_handoff(
+                request,
+                model=self.model,
+                expected_layout=worker.pd_layout,
+                main=worker.binding.layout,
+                index_block=self.index_group.block_size,
+                hash_block=self.hash_block,
+            )
+        except (KeyError, ValueError, TypeError, AttributeError, IndexError):
+            # R2 rejects this request via its recompute limit. Do not let a
+            # malformed handoff take down unrelated requests on the scheduler.
+            self.matches.pop(request.request_id, None)
+            logger.warning("Rejected incompatible HiSparse PD handoff for %s", request.request_id)
+            return 0, False
         self.matches[request.request_id] = (source, num_computed_tokens)
         # R2's pending-import path accepts a partial last page and restores Resident
         # on completion. The worker itself performs one synchronous receive.
@@ -183,7 +231,12 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         if local + num_external_tokens != source.tokens - 1:
             raise ValueError("Incomplete mandatory PD prefix")
         ids = blocks.get_block_ids()
-        writable = self.connector_scheduler.coordinator.get_host_copy_ranges(rid, local, source.tokens - 1)
+        coordinator = self.connector_scheduler.coordinator
+        # The Host group may have more local hits than the common prefix.
+        hits = blocks.get_num_hashed_blocks_per_group()[self.host_gid]
+        end = source.tokens - 1
+        start = min(end, max(local, hits * coordinator.host_manager.block_size))
+        writable = coordinator.get_host_copy_ranges(rid, start, end)
         self.pending[rid] = _Import(
             rid,
             source,
