@@ -8,3 +8,9 @@ entries:
       to the active BM DRAM pool start. The worker allocates one object per
       logical block on demand and translates only the Host block table.
       The default Host tensor path is unchanged.
+      For a one-rank P/D pair, opt in with the module paths
+      `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer` and
+      `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer`.
+      Use matching pool origins and cache prefixes. P writes packed Main KV
+      by layer. D borrows protected full pages, restores the writable tail
+      privately and loads Indexer components in a single batch.
