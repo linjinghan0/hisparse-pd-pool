@@ -20,11 +20,19 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
-from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper
+from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
 
 
 class CpuStore:
     """Only CPU aliases are dereferenceable. GVA and DVA have unrelated values."""
+
+    POOL_GVA = 2**63 + 128
+    POOL_DVA = 0x400080
+
+    def map_device(self, gva, size):
+        if gva == self.POOL_GVA and size == 1:
+            return self.POOL_DVA
+        return self.aliases(gva, size)[0]
 
     def __init__(self):
         self.live = {}
@@ -39,7 +47,7 @@ class CpuStore:
                 addresses.append(0)
                 continue
             # Deliberately include a high-bit GVA and uneven gaps between objects.
-            gva = 2**63 + 128 + self.serial * 0x100040
+            gva = self.POOL_GVA + self.serial * 0x100040
             self.serial += 1
             self.live[key] = (gva, ctypes.create_string_buffer(size))
             addresses.append(gva)
@@ -55,7 +63,7 @@ class CpuStore:
     def aliases(self, gva, size):
         for base, buf in self.live.values():
             if base <= gva and gva + size <= base + len(buf):
-                return gva - 2**63 + 0x400000, ctypes.addressof(buf) + gva - base
+                return gva - self.POOL_GVA + self.POOL_DVA, ctypes.addressof(buf) + gva - base
         raise AssertionError("Out-of-range GVA")
 
     def batch_copy(self, gvas, local, sizes, *, direct, flag):
@@ -90,11 +98,11 @@ class TestMemCachePool(unittest.TestCase):
         self.addCleanup(device.stop)
         self.store = CpuStore()
         self.transfer = MemCacheTransfer(self.store, torch.device("cpu"))
-        self.pool = MemCacheBinding(self.transfer, 8, 4, {"l0": 656, "l1": 656})
-        self.size = (656 + 656) * 8 * 4
-        self.worker = MemCacheWorker(
-            "test", self.pool, self.size, self.stream.synchronize, lambda gva, size: self.store.aliases(gva, size)[0]
+        self.pool = MemCacheBinding(
+            self.transfer, 8, 4, {"l0": 656, "l1": 656}, dram_pool_gva=self.store.POOL_GVA, mapper=self.store.map_device
         )
+        self.size = (656 + 656) * 8 * 4
+        self.worker = MemCacheWorker("test", self.pool, self.size, self.stream.synchronize)
         self.addCleanup(self.worker.close)
 
     def bind(self):
@@ -111,8 +119,76 @@ class TestMemCachePool(unittest.TestCase):
         src, dst = (local, global_ptr) if write else (global_ptr, local)
         self.pool.copy(src, dst, torch.tensor([tensor.nbytes]), to_host=write)
 
+    def test_dram_pool_origin_config(self):
+        for valid in (self.store.POOL_GVA, str(self.store.POOL_GVA), hex(self.store.POOL_GVA)):
+            self.assertEqual(parse_dram_pool_gva(valid), self.store.POOL_GVA)
+        for bad in (None, False, True, 1.2, 0, -1, "", "0x", "invalid", 2**64 - 1, 2**64):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "dram_pool_gva"):
+                parse_dram_pool_gva(bad)
+
+    def test_missing_pool_mapping_rejected_before_allocation(self):
+        mapper = MemFabricMapper.__new__(MemFabricMapper)
+        with patch.object(mapper, "_lookup", return_value=0), self.assertRaisesRegex(RuntimeError, "device mapping"):
+            MemCacheBinding(self.transfer, 8, 4, {"a": 656}, dram_pool_gva=self.store.POOL_GVA, mapper=mapper)
+        self.assertFalse(self.store.live)
+
+    def test_lower_grants_and_business_block_at_pool_start(self):
+        self.store.serial = 4
+        self.bind()
+        null = self.pool.blocks[0]
+        self.assertGreater(null.dva, self.pool.base)
+        self.assertEqual(self.pool.page_ids([0]), [0])
+        self.store.serial = 0
+        self.reserve((2, 5))
+        self.assertEqual(self.pool.base, self.store.POOL_DVA)
+        self.assertEqual(self.pool.page_ids([2]), [1])
+        self.assertEqual(self.pool.blocks[2].padding, self.pool.page_bytes)
+        self.assertLess(self.pool.blocks[5].dva, null.dva)
+        for logical in (0, 2, 5):
+            block = self.pool.blocks[logical]
+            for layer in self.pool.layers.values():
+                self.assertEqual(
+                    layer.device_ptr + block.page * self.pool.page_bytes, block.dva + block.padding + layer.offset
+                )
+                self.assertLessEqual(block.padding + layer.offset + self.pool.page_bytes, self.pool.object_bytes)
+        self.scheduler.release_blocks(((2, 1), (5, 1)), deadline=deadline())
+        self.reserve((2,), 2)
+        self.assertEqual(self.pool.base, self.store.POOL_DVA)
+        self.assertEqual(self.pool.blocks[0], null)
+
+    def test_prefill_redirects_null_without_mutating_shared_plan(self):
+        from vllm_ascend.hisparse import cache_ops
+
+        self.store.serial = 5
+        self.bind()
+        self.store.serial = 0
+        self.reserve((2,))
+        layer = self.pool.layers["l1"]
+        kernel = MagicMock()
+        src = torch.tensor([[0, 3, 4, 7, -1]], dtype=torch.int32)
+        hot = torch.zeros((2, 4, 656), dtype=torch.int8)
+        with (
+            patch.object(cache_ops, "_check_packed_cache"),
+            patch.object(cache_ops, "gather_rows_kernel", kernel),
+            patch.object(cache_ops.triton, "next_power_of_2", return_value=1024),
+        ):
+            ops = cache_ops.HiSparseNPUOps(None, address_layer=layer)
+            ops.hisparse_gather_plan(None, hot, src, torch.zeros_like(src), src >= 0)
+        first = self.pool.blocks[0].page * 4
+        call = kernel.__getitem__.return_value.call_args
+        self.assertEqual(call.args[0], self.store.POOL_DVA + self.pool.page_bytes)
+        self.assertEqual(call.args[2].tolist(), [[first, first + 3, 4, 7, -1]])
+        self.assertEqual(src.tolist(), [[0, 3, 4, 7, -1]])
+
     def test_dynamic_pages_and_original_address_formula(self):
-        self.pool = MemCacheBinding(self.transfer, 8, 128, {"l0": 656, "l1": 656})
+        self.pool = MemCacheBinding(
+            self.transfer,
+            8,
+            128,
+            {"l0": 656, "l1": 656},
+            dram_pool_gva=self.store.POOL_GVA,
+            mapper=self.store.map_device,
+        )
         self.size = 8 * 128 * 656 * 2
         self.worker.binding = self.pool
         self.worker.size = self.size
@@ -216,7 +292,7 @@ class TestMemCachePool(unittest.TestCase):
 
     def test_missing_device_map_rejects_whole_allocation(self):
         self.bind()
-        self.worker.mapper = Mock(side_effect=[0x800000, RuntimeError("unmapped")])
+        self.pool.mapper = Mock(side_effect=[0x800000, RuntimeError("unmapped")])
         with self.assertRaisesRegex(RuntimeError, "unmapped"):
             self.reserve()
         self.assertEqual(len(self.store.live), 1)
@@ -238,13 +314,13 @@ class TestMemCachePool(unittest.TestCase):
         self.assertIs(self.scheduler.reserve_blocks((2, 5), 1, deadline()), Result.NO_CAPACITY)
         self.assertEqual(len(self.store.live), 1)
         self.store.fail_last = False
-        self.worker.mapper = lambda addr, size: 0x800000
+        self.pool.mapper = lambda addr, size: 0x800000
         with self.assertRaisesRegex(ValueError, "Overlapping"):
             self.reserve(generation=2)
         for i, bad in enumerate(
             (self.pool.base - 2 * self.pool.page_bytes, self.pool.base + self.pool.max_pages * self.pool.page_bytes), 3
         ):
-            self.worker.mapper = Mock(return_value=bad)
+            self.pool.mapper = Mock(return_value=bad)
             with self.assertRaisesRegex(ValueError, "page window"):
                 self.reserve((2,), i)
         self.assertEqual(len(self.store.live), 1)
@@ -271,13 +347,13 @@ class TestMemCachePool(unittest.TestCase):
     def test_late_grant_is_discarded(self):
         self.bind()
         gate = Event()
-        mapper = self.worker.mapper
+        mapper = self.pool.mapper
 
         def delayed(gva, size):
             gate.wait(2)
             return mapper(gva, size)
 
-        self.worker.mapper = delayed
+        self.pool.mapper = delayed
         try:
             self.assertIs(self.scheduler.reserve_blocks((2,), 1, monotonic() + 0.02), Result.RETRY)
             self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
@@ -342,7 +418,9 @@ class TestMemCachePool(unittest.TestCase):
     def test_reject_unsupported_layout_and_dma(self):
         self.bind()
         with self.assertRaisesRegex(ValueError, "uniform"):
-            MemCacheBinding(self.transfer, 8, 4, {"a": 8, "b": 656})
+            MemCacheBinding(
+                self.transfer, 8, 4, {"a": 8, "b": 656}, dram_pool_gva=self.store.POOL_GVA, mapper=self.store.map_device
+            )
         with self.assertRaises(ValueError):
             self.worker.bind(128)
         runtime = SimpleNamespace(row_width=1, kv_dtype=torch.int32, hot=SimpleNamespace(block_size=4), rows_per_unit=1)

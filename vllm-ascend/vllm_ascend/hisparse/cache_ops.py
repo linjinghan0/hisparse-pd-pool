@@ -394,6 +394,15 @@ class HiSparseNPUOps:
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
         is_prefill = counts is None and state is None and attention is None
+        if is_prefill and self.address_layer is not None:
+            # R2 staging always prepends null rows. Pool page zero may belong
+            # to a different client. Redirect only these reads to our own
+            # null allocation, keeping the shared plan and Decode IDs intact.
+            binding = self.address_layer.binding
+            null_page = binding.blocks[0].page
+            if null_page:
+                is_null = (source >= 0) & (source < binding.block_size)
+                source = torch.where(is_null, source + null_page * binding.block_size, source)
         parallel_columns = min(topk, 128) if counts is not None else 0
         gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
             host_address,

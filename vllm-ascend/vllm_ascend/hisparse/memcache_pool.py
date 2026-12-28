@@ -18,7 +18,7 @@ import numpy as np
 import torch
 from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation
 
-from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper
+from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
 
 # Private writes remain unpublished. Limit a smoke-test session to the earliest
 # possible hold deadline. TODO: renew holds before supporting long-lived engines.
@@ -62,7 +62,9 @@ class MemCacheLayer:
 
 
 class MemCacheBinding(HostKVBinding):
-    def __init__(self, transfer, num_blocks: int, block_size: int, layers: dict[str, int]):
+    def __init__(
+        self, transfer, num_blocks: int, block_size: int, layers: dict[str, int], *, dram_pool_gva: int, mapper
+    ):
         if num_blocks < 2 or block_size <= 0 or not layers or min(layers.values()) <= 0:
             raise ValueError("Invalid HiSparse Host pool dimensions")
         if len(set(layers.values())) != 1:
@@ -82,7 +84,11 @@ class MemCacheBinding(HostKVBinding):
         self.max_pages = min((2**31 - 1) // block_size, 2**24)
         # Fixed-size objects need only two neighbouring buckets for overlap checks.
         self._ranges: dict[str, dict[int, _Block]] = {"gva": {}, "dva": {}}
-        self.base = 0
+        # Resolve once on this worker. The first allocation can be anywhere
+        # in the pool, including above pages granted on a later request.
+        self.mapper = mapper
+        self.pool_gva = dram_pool_gva
+        self.base = mapper(dram_pool_gva, 1)
         self.host_rows = block_size
         self.deadline = 0.0
 
@@ -91,16 +97,20 @@ class MemCacheBinding(HostKVBinding):
             raise RuntimeError("HiSparse MemCache mapping is unavailable or expiring")
 
     def place(self, raw):
-        """Build an uncommitted grant. An address below a live origin cannot rebase old tables."""
+        """Compute aligned device pages without changing the engine's origin."""
         page = self.page_bytes
-        # The R2 null block stays mapped until close. Use it as actual page
-        # zero, including for Prefill staging and redirected warm-up writes.
-        base = self.base or raw[0][3]
+        base = self.base
         blocks = {}
         for i, (key, generation, gva, dva) in raw.items():
+            if gva < self.pool_gva or dva < base:
+                raise ValueError("MemCache object below the configured HiSparse page window")
             padding = (base - dva) % page
+            # Page ID 0 is a sentinel in Resolve. A real object can start at
+            # the pool origin even when the R2 null block lives elsewhere.
+            if i != 0 and dva == base:
+                padding = page
             physical = (dva + padding - base) // page
-            if not 0 <= physical < self.max_pages or (physical == 0) != (i == 0):
+            if physical >= self.max_pages:
                 raise ValueError("MemCache DVA falls outside the fixed HiSparse page window")
             blocks[i] = _Block(key, generation, gva, dva, physical, padding)
         for space, active in self._ranges.items():
@@ -113,10 +123,9 @@ class MemCacheBinding(HostKVBinding):
                     if other is not None and abs(getattr(other, space) - addr) < self.object_bytes:
                         raise ValueError(f"Overlapping MemCache objects in {space}")
                 staged[bucket] = block
-        return base, blocks
+        return blocks
 
-    def install(self, base, blocks):
-        self.base = base
+    def install(self, blocks):
         self.blocks.update(blocks)
         for space, index in self._ranges.items():
             for block in blocks.values():
@@ -207,12 +216,11 @@ class MemCacheBinding(HostKVBinding):
 
 
 class MemCacheWorker:
-    def __init__(self, session, binding, size, drain, mapper):
+    def __init__(self, session, binding, size, drain):
         self.session = session
         self.binding = binding
         self.size = size
         self.drain = drain
-        self.mapper = mapper
         self.store = binding.transfer.store
         self.prefix = uuid4().hex
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="HiSparsePool")
@@ -228,7 +236,7 @@ class MemCacheWorker:
             grant = self.allocate((0,), 0)
             if grant is None:
                 raise MemoryError("MemCache could not reserve the R2 null block")
-            self.binding.install(*grant)
+            self.binding.install(grant)
             self.binding.deadline = start + _WRITE_TTL_MS / 1000 - _DRAIN_MARGIN_S
         self.binding.check_live()
         return self.binding
@@ -243,7 +251,7 @@ class MemCacheWorker:
             return None
         try:
             raw = {
-                i: (key, generation, int(gva), self.mapper(int(gva), size))
+                i: (key, generation, int(gva), self.binding.mapper(int(gva), size))
                 for i, key, gva in zip(ids, keys, gvas, strict=True)
             }
             return self.binding.place(raw)
@@ -262,7 +270,7 @@ class MemCacheWorker:
     def discard_late(self, future):
         result = future.result()
         if result:
-            self.discard([b.key for b in result[1].values()])
+            self.discard([b.key for b in result.values()])
 
     def flush(self, deadline):
         if self.pending is not None:
@@ -339,7 +347,7 @@ class MemCacheScheduler:
             return HostPoolReservation.RETRY
         if grant is None:
             return HostPoolReservation.NO_CAPACITY
-        binding.install(*grant)
+        binding.install(grant)
         return HostPoolReservation.MAPPED
 
     def abort_reservation(self, generation, *, may_be_live, deadline):
@@ -413,12 +421,14 @@ def create_memcache_provider(config, caches, *, is_worker):
         raise ValueError("Insufficient logical Host capacity")
     # This provider exclusively owns the region. R2's _ProviderHostPool skips
     # the tensor-backed allocator, including its TP shared-memory registration.
+    options = config.kv_transfer_config.kv_connector_extra_config["host_pool_provider"]
+    pool_gva = parse_dram_pool_gva(options.get("dram_pool_gva"))
     device = torch.device("npu", torch.npu.current_device())
     region = MemFabricSharedHostRegion([size])
     try:
         transfer = MemCacheTransfer(region.store, device)
-        binding = MemCacheBinding(transfer, count, block, layers)
-        worker = MemCacheWorker(session, binding, size, torch.npu.synchronize, MemFabricMapper())
+        binding = MemCacheBinding(transfer, count, block, layers, dram_pool_gva=pool_gva, mapper=MemFabricMapper())
+        worker = MemCacheWorker(session, binding, size, torch.npu.synchronize)
     except BaseException:
         region.store.close()
         raise

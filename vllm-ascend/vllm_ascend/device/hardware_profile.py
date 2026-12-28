@@ -130,7 +130,7 @@ class HardwareCapability(Enum):
     FP8_ATTENTION = auto()
     # Fused mapped-Host refill and sparse attention for packed C8 HiSparse decode.
     HISPARSE_C8_OVERLAP = auto()
-    # MemCache SDMA transport with a verified per-layer device mapping.
+    # MemCache SDMA transport with a shared DRAM device address window.
     HISPARSE_MEMCACHE_SDMA = auto()
     CROSS_DP_HBM_ENGRAM = auto()
     # Offload HiSparse FULL decode follower refills via Ascend 950 Triton descriptors and MemFabric URMA.

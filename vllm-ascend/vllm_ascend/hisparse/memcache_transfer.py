@@ -19,6 +19,18 @@ _DEVICE = 1
 _GET_DATA_FOR_LAYER_WISE = 1  # mmc_def.h, private writes are not READABLE yet.
 
 
+def parse_dram_pool_gva(value: int | str | None) -> int:
+    """Read the current BM Host pool origin, never a local rank or object address."""
+    if isinstance(value, str):
+        try:
+            value = int(value, 0)
+        except ValueError as exc:
+            raise ValueError("dram_pool_gva requires a decimal or 0x-prefixed address") from exc
+    if type(value) is not int or not 0 < value < 2**64 - 1:
+        raise ValueError("ascend_memcache requires host_pool_provider.dram_pool_gva for the active BM pool")
+    return value
+
+
 class MemFabricMapper:
     """Query the VA registry used by MemCache, without creating another BM pool."""
 
@@ -43,7 +55,9 @@ class MemFabricMapper:
             raise ValueError("Invalid MemCache object range")
         last = gva + size - 1
         device = self._lookup(gva, _DEVICE)
-        if not 0 < device <= (1 << 63) - size or self._lookup(last, _DEVICE) != device + size - 1:
+        if not 0 < device <= (1 << 63) - size:
+            raise RuntimeError("MemCache GVA has no valid device mapping on this worker")
+        if size > 1 and self._lookup(last, _DEVICE) != device + size - 1:
             raise RuntimeError("MemCache block has no contiguous device mapping for native HiSparse Gather")
         return device
 
