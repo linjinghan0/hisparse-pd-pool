@@ -8,9 +8,11 @@ table and its recycled-slot invalidations use the aligned device page IDs.
 
 from __future__ import annotations
 
+import logging
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass
+from threading import Event
 from time import monotonic
 from uuid import uuid4
 
@@ -29,6 +31,8 @@ from vllm_ascend.hisparse.memcache_ipc import (
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_refs import PublishedPages, PublishedPageUnavailable, page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, resolve_dram_pool_gva
+
+logger = logging.getLogger(__name__)
 
 # Private writes remain unpublished. Limit a smoke-test session to the earliest
 # possible hold deadline. TODO: renew holds before supporting long-lived engines.
@@ -246,7 +250,9 @@ class MemCacheWorker:
         self.store = binding.transfer.store
         self.reads = PublishedPages(self.store, _WRITE_TTL_MS)
         self.prefix = uuid4().hex
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="HiSparsePool")
+        self.executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="HiSparsePool", initializer=self._select_device
+        )
         self.pending: Future | None = None
         self.closed = False
         self.claimed = False
@@ -256,10 +262,45 @@ class MemCacheWorker:
         self.server = None
         self.pd_layout = None
         self.prefix_lookup = None
+        self.owner_path = None
+        self.owner_epoch = None
+        self.drained_ranks = set()
+        self.all_drained = Event()
+        self.closing = False
+
+    def _select_device(self):
+        # The SDK and VA registry may consult the calling thread's device.
+        if self.binding.transfer.device.type == "npu":
+            torch.npu.set_device(self.binding.transfer.device)
+
+    def _drained(self, rank, *, deadline):
+        if self.rank or not 0 < rank < self.tp:
+            raise ValueError("Invalid HiSparse drain acknowledgement")
+        self.drained_ranks.add(rank)
+        if len(self.drained_ranks) == self.tp - 1:
+            self.all_drained.set()
+
+    def _finish_group(self):
+        # Never use a collective on teardown. A failed peer might never enter it.
+        if self.rank:
+            if self.owner_epoch is not None and self.owner_path is not None:
+                try:
+                    owner = RankClient(self.owner_path, epoch=self.owner_epoch)
+                    owner.call("drained", self.rank, deadline=monotonic() + 1)
+                except (OSError, RuntimeError):
+                    logger.warning("HiSparse owner unavailable at follower shutdown")
+            return False
+        if self.tp == 1 or len(self.binding.blocks) <= 1:
+            return True
+        if self.all_drained.wait(timeout=2):
+            return True
+        logger.warning("Unconfirmed TP drain, leaving residual Store holds to expire")
+        return False
 
     def lookup(self, keys, *, deadline):
         if self.rank or self.prefix_lookup is None or monotonic() >= deadline:
             raise RuntimeError("Prefix lookup unavailable")
+        self._select_device()
         return self.prefix_lookup(keys)
 
     def describe(self, *, deadline):
@@ -281,6 +322,7 @@ class MemCacheWorker:
             self.path,
             dict(
                 describe=self.describe,
+                drained=self._drained,
                 lookup=self.lookup,
                 reserve=scheduler.grant,
                 attach=scheduler.attach,
@@ -388,11 +430,17 @@ class MemCacheWorker:
     def close(self):
         if self.closed:
             return
-        if self.server is not None:
-            self.server.close()
+        self.closing = True
         self.binding.deadline = 0
-        self.executor.shutdown(wait=True)
-        self.drain()
+        # Keep rank zero listening for matching-session drain acknowledgements.
+        # Closing workers no longer accept new grants or attachments.
+        try:
+            self.drain()
+            release_group = self._finish_group()
+        finally:
+            if self.server is not None:
+                self.server.close()
+            self.executor.shutdown(wait=True)
         self.closed = True
         if _SESSIONS.get(self.session) is self:
             del _SESSIONS[self.session]
@@ -404,7 +452,7 @@ class MemCacheWorker:
                 # Only the null block belongs to a follower. The owner keeps the
                 # Store hold until every rank has retired its device mappings.
                 owned = (
-                    self.binding.blocks if not self.rank else {i: b for i, b in self.binding.blocks.items() if i == 0}
+                    self.binding.blocks if release_group else {i: b for i, b in self.binding.blocks.items() if i == 0}
                 )
                 self.retire(owned.values())
             finally:
@@ -435,8 +483,8 @@ class MemCacheScheduler(HostViewProvider):
         self.last_ids = ()
 
     def grant(self, ids, generation, keys, *, deadline):
-        if self.worker.rank:
-            raise RuntimeError("Follower cannot allocate for the group")
+        if self.worker.rank or self.worker.closing or self.worker.drained_ranks:
+            raise RuntimeError("HiSparse rank group no longer accepts grants")
         candidates = {i: page_ref(key) for i, key in keys}
         state = self._reserve(tuple(ids), generation, deadline, candidates)
         rows = []
@@ -446,11 +494,15 @@ class MemCacheScheduler(HostViewProvider):
                 rows.append((i, b.key, b.gva, b.padding, b.borrowed))
         return state.name, rows
 
-    def attach(self, rows, generation, *, deadline):
+    def attach(self, rows, generation, owner_epoch, *, deadline):
         binding = self.worker.binding
         binding.check_live()
         if not self.worker.rank or self.closed or generation <= self.last_generation or not rows:
             raise RuntimeError("Invalid rank attachment")
+        if self.worker.owner_epoch not in (None, owner_epoch) or not owner_epoch:
+            raise RuntimeError("HiSparse owner session changed")
+        self.worker.owner_epoch = owner_epoch
+        self.worker._select_device()
         self.last_generation = generation
         raw = {}
         borrowed = set()
@@ -539,6 +591,11 @@ class MemCacheScheduler(HostViewProvider):
             return
         worker.flush(deadline)
         if matching:
+            if worker.tp > 1:
+                # A scheduler acknowledgement is insufficient to order work
+                # on another rank's NPU. Drain once per release batch.
+                worker._select_device()
+                worker.drain()
             for i in matching:
                 worker.binding.remove(i)
             if worker.rank:
@@ -603,6 +660,7 @@ def create_memcache_provider(config, caches, *, is_worker):
             worker.tp = tp
             worker.rank = group.rank_in_group
             worker.path = endpoint(config, worker.rank)
+            worker.owner_path = endpoint(config, 0)
             binding.shared_tp = tp > 1
             binding.writer = worker.rank == 0
     except BaseException:

@@ -34,7 +34,7 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     ):
         pool = cache_handles[0].runtime.host_pool
         manager = None
-        self._pool_tp = getattr(self._host_binding, "shared_tp", False)
+        self._pool_tp = getattr(getattr(self, "_host_binding", None), "shared_tp", False)
         if self._pool_tp:
             is_host_writer = self._host_binding.writer
         if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Address translation and bulk DMA for a single-worker HiSparse pool.
+"""Address translation and bulk DMA for a HiSparse pool worker.
 
 Gather reads the mapped layer directly on the NPU. Only page transfers, row
 mirrors and copy-on-write use the Store's GVA-based batch API.

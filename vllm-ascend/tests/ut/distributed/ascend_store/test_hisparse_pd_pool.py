@@ -324,6 +324,22 @@ class TestHiSparseProducer(unittest.TestCase):
                 connector.wait_for_save()
             dec.assert_called_once_with(["main"])
 
+    def test_cancel_before_dispatch_releases_only_mandatory_handoff(self):
+        for handoff_id in ("wire", ""):
+            connector = object.__new__(HiSparseConnector)
+            source = Handoff(handoff_id, 129, ("main",), ("index",), 128)
+            req = SimpleNamespace(request_id="r")
+            connector.connector_scheduler = SimpleNamespace(requests={"r": req})
+            connector.formats = {"r": None}
+            connector.matches = {}
+            connector.cursors = {"r": 128}
+            connector.pending = {"r": _Import("r", source, (1,), (), (1,), frozenset())}
+            connector.releases = []
+            for _ in range(2):
+                connector.request_finished_all_groups(req, ())
+            self.assertFalse(connector.pending or connector.formats or connector.cursors)
+            self.assertEqual(connector.releases, [source] if handoff_id else [])
+
     def test_failed_indexer_reported_once_and_handoff_released_once(self):
         connector = object.__new__(HiSparseConnector)
         source = Handoff("id", 129, ("main",), ("index",), 128)

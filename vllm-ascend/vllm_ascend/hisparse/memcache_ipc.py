@@ -135,6 +135,9 @@ class RankServer:
                     else:
                         result = self.handlers[method](*args, deadline=deadline)
                     reply = (True, result)
+                except TimeoutError as exc:
+                    # R2 retries and reconciles an uncertain result by generation.
+                    reply = (None, str(exc))
                 except Exception as exc:
                     reply = (False, str(exc))
                 # A late reservation is reconciled by generation on abort.
@@ -150,10 +153,11 @@ class RankServer:
 
 
 class RankClient:
-    def __init__(self, path):
+    def __init__(self, path, *, epoch=None):
         self.path = path
-        self.epoch = None
-        self.epoch = self.call("hello", deadline=monotonic() + 5)
+        self.epoch = epoch
+        if epoch is None:
+            self.epoch = self.call("hello", deadline=monotonic() + 5)
 
     def call(self, method, *args, deadline):
         with socket.socket(socket.AF_UNIX) as sock:
@@ -161,6 +165,8 @@ class RankClient:
             sock.connect(self.path)
             _write(sock, (self.epoch, method, args, deadline), deadline)
             ok, value = _read(sock, deadline)
+        if ok is None:
+            raise TimeoutError(value)
         if not ok:
             raise RuntimeError(f"HiSparse {method} failed: {value}")
         return value
@@ -198,7 +204,7 @@ class ReplicatedScheduler(HostViewProvider):
         if state != HostPoolReservation.MAPPED.name:
             return HostPoolReservation[state]
         for peer in self.clients[1:]:
-            peer.call("attach", rows, generation, deadline=deadline)
+            peer.call("attach", rows, generation, self.clients[0].epoch, deadline=deadline)
         return {row[0]: candidates[row[0]] for row in rows if row[-1]}
 
     def abort_reservation(self, generation, *, may_be_live, deadline):

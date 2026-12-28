@@ -20,7 +20,7 @@ except ModuleNotFoundError as exc:
         raise
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
-from vllm_ascend.hisparse.memcache_ipc import RankClient, ReplicatedScheduler, endpoint, replica_id
+from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, ReplicatedScheduler, endpoint, replica_id
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
 from vllm_ascend.hisparse.memcache_refs import page_ref
 from vllm_ascend.hisparse.memcache_transfer import (
@@ -143,6 +143,8 @@ class TestMemCachePool(unittest.TestCase):
         follower.rank = 1
         self.addCleanup(follower.close)
         for rank, worker in enumerate((self.worker, follower)):
+            worker.tp = 2
+            worker.owner_path = f"{root}/0"
             worker.path = f"{root}/{rank}"
             worker.bind(self.size)
             self.addCleanup(worker.server.close)
@@ -159,6 +161,48 @@ class TestMemCachePool(unittest.TestCase):
             sched.reserve_blocks((2,), 2, deadline())
         sched.abort_reservation(2, may_be_live=False, deadline=deadline())
         self.assertEqual(len(self.store.live), 2)
+
+        # A lost reply followed by a stale release must not retire the
+        # next generation. A normal group shutdown drains both views.
+        other.mapper = lambda g, n: self.store.map_device(g, n) + 0x800000
+        self.assertIs(sched.reserve_blocks((2,), 3, deadline()), Result.MAPPED)
+        sched.release_blocks(((2, 1),), deadline=deadline())
+        self.assertEqual(other.blocks[2].generation, 3)
+        follower.close()
+        self.assertTrue(self.worker.all_drained.is_set())
+        self.assertEqual(len(self.store.live), 2)
+        self.worker.close()
+        self.assertFalse(self.store.live)
+
+    def test_owner_does_not_retire_unconfirmed_mappings(self):
+        self.bind()
+        self.worker.tp = 2
+        self.reserve()
+        live = {self.pool.blocks[i].key for i in (2, 5)}
+        with patch.object(self.worker.all_drained, "wait", return_value=False):
+            self.worker.close()
+        self.assertEqual(set(self.store.live), live)
+
+    def test_rank_timeout_and_stale_session(self):
+        with TemporaryDirectory(dir="/tmp") as root:
+            path = f"{root}/rank"
+            first = RankServer(path, {"release": Mock(side_effect=TimeoutError("busy"))})
+            try:
+                old = RankClient(path)
+                with self.assertRaisesRegex(TimeoutError, "busy"):
+                    old.call("release", deadline=deadline())
+            finally:
+                first.close()
+            release = Mock(return_value=None)
+            second = RankServer(path, {"release": release})
+            try:
+                with self.assertRaisesRegex(RuntimeError, "Stale"):
+                    old.call("release", deadline=deadline())
+                release.assert_not_called()
+                RankClient(path).call("release", deadline=deadline())
+                release.assert_called_once()
+            finally:
+                second.close()
 
     def test_two_dp_replicas_share_capacity_but_not_logical_ids(self):
         replicas = [

@@ -229,6 +229,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         store = getattr(self, "index_store", None)
         try:
             if store is not None:
+                get_memcache_worker(self._vllm_config).drain()
                 self.index_store = None
                 self.indexer.unregister(store)
         finally:
@@ -494,6 +495,11 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     def request_finished_all_groups(self, request, block_ids):
         self.formats.pop(request.request_id, None)
         self.cursors.pop(request.request_id, None)
+        # Cancellation can arrive after allocation but before metadata
+        # dispatch. Never import into a block whose generation can now retire.
+        job = self.pending.pop(request.request_id, None)
+        if job is not None and job.handoff.handoff_id:
+            self.releases.append(job.handoff)
         match = self.matches.pop(request.request_id, None)
         if match and match[0].handoff_id:
             self.releases.append(match[0])
