@@ -19,7 +19,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolC
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
-from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, endpoint, topology
+from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, endpoint, replica_id, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_transfer import resolve_dram_pool_gva
 
@@ -137,7 +137,7 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         self.main = None
         prefix = extra.get("cache_prefix")
         self.prefix = prefix
-        self.instance = vllm_config.instance_id
+        self.instance = replica_id(vllm_config)
         # BM is joined inside KVPoolWorker. Only the worker constructs the
         # Store families, and registration happens after this constructor.
         config = copy(vllm_config)
@@ -147,6 +147,8 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         if self.worker is not None:
             try:
                 self.main = _main_layout(kv_cache_config.kv_cache_groups)
+                # Packed C8 may defer the actual Store init until the first IO.
+                self.worker.transfer.io.backend.ensure_initialized()
                 self.pool_gva = resolve_dram_pool_gva(
                     self.worker.transfer.io.backend.store, extra.get("host_pool_provider", {}).get("dram_pool_gva")
                 )

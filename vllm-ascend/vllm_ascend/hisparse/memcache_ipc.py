@@ -42,12 +42,23 @@ def topology(config):
     return tp
 
 
+def replica_id(config):
+    """Keep the serving DP index even when vLLM collapses dense compute DP."""
+    p = config.parallel_config
+    index = getattr(p, "data_parallel_index", None)
+    if index is None:
+        if getattr(p, "data_parallel_size", 1) != 1:
+            raise ValueError("A serving DP index is required for a multi-replica pool")
+        index = 0
+    if type(index) is not int or index < 0 or not config.instance_id:
+        raise ValueError("Invalid HiSparse replica identity")
+    # This scopes private bindings only. Prefix keys deliberately exclude DP.
+    return f"{config.instance_id}/dp-{index}"
+
+
 def endpoint(config, rank):
     # Use a short private directory: AF_UNIX paths are limited to 108 bytes on Linux.
-    p = config.parallel_config
-    identity = (config.instance_id, p.data_parallel_index, config.kv_transfer_config.kv_role)
-    if not identity[0]:
-        raise ValueError("A unique engine instance ID is required")
+    identity = (replica_id(config), config.kv_transfer_config.kv_role)
     root = Path("/tmp") / f"vllm-hsp-{os.getuid()}"
     root.mkdir(mode=0o700, exist_ok=True)
     info = root.lstat()

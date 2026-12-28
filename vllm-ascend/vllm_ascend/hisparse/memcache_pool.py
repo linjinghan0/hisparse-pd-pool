@@ -18,7 +18,14 @@ import numpy as np
 import torch
 from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation, HostViewProvider
 
-from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, ReplicatedScheduler, endpoint, topology
+from vllm_ascend.hisparse.memcache_ipc import (
+    RankClient,
+    RankServer,
+    ReplicatedScheduler,
+    endpoint,
+    replica_id,
+    topology,
+)
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_refs import PublishedPages, PublishedPageUnavailable, page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, resolve_dram_pool_gva
@@ -401,9 +408,9 @@ class MemCacheWorker:
 
 
 def get_memcache_worker(config) -> MemCacheWorker:
-    worker = _SESSIONS.get(config.instance_id)
+    worker = _SESSIONS.get(replica_id(config))
     if worker is None or worker.closed:
-        raise RuntimeError("The HiSparse MemCache worker must be bound in this UniProc engine")
+        raise RuntimeError("The HiSparse MemCache worker must be bound in this replica")
     return worker
 
 
@@ -542,7 +549,7 @@ def create_memcache_provider(config, caches, *, is_worker):
     tp = topology(config)
     if config.kv_transfer_config.kv_connector != "HiSparseConnector":
         raise ValueError("MemCache requires a standalone HiSparseConnector")
-    session = config.instance_id
+    session = replica_id(config)
     remote = config.parallel_config.distributed_executor_backend == "mp"
     if not is_worker:
         if remote:

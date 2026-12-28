@@ -20,7 +20,7 @@ except ModuleNotFoundError as exc:
         raise
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
-from vllm_ascend.hisparse.memcache_ipc import RankClient, ReplicatedScheduler
+from vllm_ascend.hisparse.memcache_ipc import RankClient, ReplicatedScheduler, endpoint, replica_id
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
 from vllm_ascend.hisparse.memcache_refs import page_ref
 from vllm_ascend.hisparse.memcache_transfer import (
@@ -159,6 +159,33 @@ class TestMemCachePool(unittest.TestCase):
             sched.reserve_blocks((2,), 2, deadline())
         sched.abort_reservation(2, may_be_live=False, deadline=deadline())
         self.assertEqual(len(self.store.live), 2)
+
+    def test_two_dp_replicas_share_capacity_but_not_logical_ids(self):
+        replicas = [
+            SimpleNamespace(
+                instance_id="instance",
+                parallel_config=SimpleNamespace(data_parallel_rank=0, data_parallel_index=dp),
+                kv_transfer_config=SimpleNamespace(kv_role="kv_consumer"),
+            )
+            for dp in (0, 1)
+        ]
+        self.assertNotEqual(endpoint(replicas[0], 0), endpoint(replicas[1], 0))
+        self.bind()
+        binding = MemCacheBinding(
+            self.transfer, 8, 4, {"l0": 656, "l1": 656}, dram_pool_gva=self.store.POOL_GVA, mapper=self.store.map_device
+        )
+        peer = MemCacheWorker(replica_id(replicas[1]), binding, self.size, Mock())
+        self.addCleanup(peer.close)
+        peer.bind(self.size)
+        scheduler = MemCacheScheduler(peer)
+        self.reserve((2,), 1)
+        self.store.fail_last = True
+        self.assertIs(scheduler.reserve_blocks((2,), 1, deadline()), Result.NO_CAPACITY)
+        self.store.fail_last = False
+        self.assertIs(scheduler.reserve_blocks((2,), 2, deadline()), Result.MAPPED)
+        self.assertNotEqual(self.pool.blocks[2].gva, binding.blocks[2].gva)
+        self.scheduler.release_blocks(((2, 1),), deadline=deadline())
+        self.assertIn(binding.blocks[2].key, self.store.live)
 
     def test_joined_origin_is_authoritative(self):
         origin = self.store.POOL_GVA
