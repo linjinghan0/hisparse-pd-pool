@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Dynamic Host blocks for the single-worker R2 MemCache provider.
+"""Dynamic Host blocks for the R2 MemCache provider.
 
 The scheduler and DMA keep logical IDs. Only the worker's Host attention
 table and its recycled-slot invalidations use the aligned device page IDs.
@@ -18,6 +18,7 @@ import numpy as np
 import torch
 from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation, HostViewProvider
 
+from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, ReplicatedScheduler, endpoint, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_refs import PublishedPages, PublishedPageUnavailable, page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, resolve_dram_pool_gva
@@ -242,6 +243,36 @@ class MemCacheWorker:
         self.pending: Future | None = None
         self.closed = False
         self.claimed = False
+        self.rank = 0
+        self.tp = 1
+        self.path = None
+        self.server = None
+        self.pd_layout = None
+
+    def describe(self, *, deadline):
+        layout = self.binding.layout
+        return dict(
+            origin=self.binding.pool_gva,
+            layers=layout.layers,
+            block=layout.block_size,
+            width=layout.row_bytes,
+            count=self.binding.num_blocks,
+            pd_layout=self.pd_layout,
+        )
+
+    def serve(self):
+        if self.path is None or self.server is not None:
+            return
+        scheduler = MemCacheScheduler(self)
+        self.server = RankServer(
+            self.path,
+            dict(
+                describe=self.describe,
+                reserve=scheduler.grant,
+                attach=scheduler.attach,
+                release=scheduler.release_blocks,
+            ),
+        )
 
     def bind(self, size):
         if self.closed or size != self.size:
@@ -254,6 +285,7 @@ class MemCacheWorker:
             self.binding.install(grant)
             self.binding.deadline = start + _WRITE_TTL_MS / 1000 - _DRAIN_MARGIN_S
         self.binding.check_live()
+        self.serve()
         return self.binding
 
     def allocate(self, ids, generation):
@@ -342,6 +374,8 @@ class MemCacheWorker:
     def close(self):
         if self.closed:
             return
+        if self.server is not None:
+            self.server.close()
         self.binding.deadline = 0
         self.executor.shutdown(wait=True)
         self.drain()
@@ -353,7 +387,12 @@ class MemCacheWorker:
                 self.pending.result()
         finally:
             try:
-                self.retire(self.binding.blocks.values())
+                # Only the null block belongs to a follower. The owner keeps the
+                # Store hold until every rank has retired its device mappings.
+                owned = (
+                    self.binding.blocks if not self.rank else {i: b for i, b in self.binding.blocks.items() if i == 0}
+                )
+                self.retire(owned.values())
             finally:
                 self.binding.blocks.clear()
                 self.binding._ranges.clear()
@@ -380,6 +419,39 @@ class MemCacheScheduler(HostViewProvider):
         self.closed = False
         self.last_generation = 0
         self.last_ids = ()
+
+    def grant(self, ids, generation, keys, *, deadline):
+        if self.worker.rank:
+            raise RuntimeError("Follower cannot allocate for the group")
+        candidates = {i: page_ref(key) for i, key in keys}
+        state = self._reserve(tuple(ids), generation, deadline, candidates)
+        rows = []
+        if state is HostPoolReservation.MAPPED:
+            for i in ids:
+                b = self.worker.binding.blocks[i]
+                rows.append((i, b.key, b.gva, b.padding, b.borrowed))
+        return state.name, rows
+
+    def attach(self, rows, generation, *, deadline):
+        binding = self.worker.binding
+        binding.check_live()
+        if not self.worker.rank or self.closed or generation <= self.last_generation or not rows:
+            raise RuntimeError("Invalid rank attachment")
+        self.last_generation = generation
+        raw = {}
+        borrowed = set()
+        for i, key, gva, _, view in rows:
+            if not 0 < i < binding.num_blocks or i in raw or i in binding.blocks:
+                raise ValueError("Invalid follower logical ID")
+            if view:
+                borrowed.add(i)
+            raw[i] = (key, generation, gva, binding.mapper(gva, binding.object_bytes))
+        blocks = binding.place(raw, borrowed)
+        if any(blocks[i].padding != padding for i, _, _, padding, _ in rows):
+            raise ValueError("Inconsistent aligned payload across TP ranks")
+        if monotonic() >= deadline:
+            raise TimeoutError("Follower mapping timed out")
+        binding.install(blocks)
 
     def reserve_blocks(self, block_ids, generation, deadline):
         return self._reserve(block_ids, generation, deadline, {})
@@ -455,6 +527,8 @@ class MemCacheScheduler(HostViewProvider):
         if matching:
             for i in matching:
                 worker.binding.remove(i)
+            if worker.rank:
+                return
             worker.pending = worker.executor.submit(worker.retire, tuple(matching.values()))
             if not abort:
                 worker.flush(deadline)
@@ -465,16 +539,14 @@ class MemCacheScheduler(HostViewProvider):
 
 def create_memcache_provider(config, caches, *, is_worker):
     """R2 calls the worker factory during binding, before constructing the scheduler."""
-    if (
-        config.parallel_config.world_size != 1
-        or config.parallel_config.distributed_executor_backend != "uni"
-        or caches.hisparse_shared_host_pool
-        or not config.model_config.enforce_eager
-        or config.kv_transfer_config.kv_connector != "HiSparseConnector"
-    ):
-        raise ValueError("MemCache requires eager UniProc, one rank and standalone HiSparseConnector")
+    tp = topology(config)
+    if config.kv_transfer_config.kv_connector != "HiSparseConnector":
+        raise ValueError("MemCache requires a standalone HiSparseConnector")
     session = config.instance_id
+    remote = config.parallel_config.distributed_executor_backend == "mp"
     if not is_worker:
+        if remote:
+            return ReplicatedScheduler([RankClient(endpoint(config, i)) for i in range(tp)])
         if session not in _SESSIONS:
             raise RuntimeError("MemCache requires the bound worker in the same engine process")
         return MemCacheScheduler(_SESSIONS[session])
@@ -510,6 +582,15 @@ def create_memcache_provider(config, caches, *, is_worker):
         transfer = MemCacheTransfer(region.store, device)
         binding = MemCacheBinding(transfer, count, block, layers, dram_pool_gva=pool_gva, mapper=MemFabricMapper())
         worker = MemCacheWorker(session, binding, size, torch.npu.synchronize)
+        if remote:
+            from vllm.distributed import get_tp_group
+
+            group = get_tp_group()
+            worker.tp = tp
+            worker.rank = group.rank_in_group
+            worker.path = endpoint(config, worker.rank)
+            binding.shared_tp = tp > 1
+            binding.writer = worker.rank == 0
     except BaseException:
         region.store.close()
         raise

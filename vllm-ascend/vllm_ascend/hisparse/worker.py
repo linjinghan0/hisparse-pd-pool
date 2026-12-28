@@ -34,6 +34,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
     ):
         pool = cache_handles[0].runtime.host_pool
         manager = None
+        self._pool_tp = getattr(self._host_binding, "shared_tp", False)
+        if self._pool_tp:
+            is_host_writer = self._host_binding.writer
         if shared_host_region is not None or uses_memfabric_pd(pool.vllm_config.kv_transfer_config):
             manager = AscendHiSparseOffloadManager.from_host_pool(pool)
             is_host_writer = manager.is_host_writer
@@ -52,7 +55,9 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         self.cache_layer_names = tuple(cache_layer_names)
         self.shared_host_region = manager.shared_region if manager is not None else None
         self._host_write_sync = (
-            torch.zeros(1, dtype=torch.int32, device=device) if self.shared_host_region is not None else None
+            torch.zeros(1, dtype=torch.int32, device=device)
+            if self.shared_host_region is not None or self._pool_tp
+            else None
         )
 
     def _init_dma(self):
@@ -126,9 +131,14 @@ class AscendHiSparseConnectorWorker(_core.HiSparseConnectorWorker):
         if owner is None or not owner.try_call(self, block_ids, request_state_indices):
             return super().invalidate_blocks(block_ids, request_state_indices)
 
+    def _copy_host_blocks(self, host_cow_copies, previous_host_write_event):
+        super()._copy_host_blocks(host_cow_copies, previous_host_write_event)
+        if host_cow_copies and self._pool_tp:
+            _core.get_tp_group().barrier()
+
     def _finish_previous_step(self) -> None:
         super()._finish_previous_step()
-        if self.shared_host_region is not None:
+        if self.shared_host_region is not None or self._pool_tp:
             # All ranks must observe TP0's completed local Host writes before reading Source.
             torch.accelerator.current_stream().wait_event(self.host_write_event)
             _core.get_tp_group().broadcast(self._host_write_sync, src=0)

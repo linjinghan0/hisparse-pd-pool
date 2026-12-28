@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from copy import copy
 from dataclasses import replace
+from time import monotonic
 
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -18,6 +19,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolC
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
+from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, endpoint, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_transfer import resolve_dram_pool_gva
 
@@ -118,17 +120,21 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         transfer = vllm_config.kv_transfer_config
         extra = transfer.kv_connector_extra_config
         parallel = vllm_config.parallel_config
+        self.tp = topology(vllm_config)
+        self.remote = parallel.distributed_executor_backend == "mp"
+        self.server = None
         if (
             transfer.kv_role != "kv_producer"
-            or parallel.world_size != 1
-            or parallel.distributed_executor_backend != "uni"
-            or extra.get("store_tp_size", 1) != 1
+            or extra.get("store_tp_size", self.tp) != self.tp
             or extra.get("use_layerwise") is not True
             or not vllm_config.model_config.enforce_eager
             or vllm_config.speculative_config is not None
         ):
-            raise ValueError("HiSparse PD producer requires one eager UniProc rank, layerwise saves and no speculation")
-        self.main = _main_layout(kv_cache_config.kv_cache_groups)
+            raise ValueError(
+                "HiSparse PD producer requires store_tp_size equal to TP, layerwise saves and no speculation"
+            )
+        # Scheduler groups may contain only representative specs.
+        self.main = None
         prefix = extra.get("cache_prefix")
         self.prefix = prefix
         self.instance = vllm_config.instance_id
@@ -140,6 +146,7 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         super().__init__(config, role, kv_cache_config)
         if self.worker is not None:
             try:
+                self.main = _main_layout(kv_cache_config.kv_cache_groups)
                 self.pool_gva = resolve_dram_pool_gva(
                     self.worker.transfer.io.backend.store, extra.get("host_pool_provider", {}).get("dram_pool_gva")
                 )
@@ -149,6 +156,12 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
             except BaseException:
                 self.shutdown()
                 raise
+
+        elif self.remote:
+            specs = [RankClient(endpoint(config, i)).call("describe", deadline=monotonic() + 5) for i in range(self.tp)]
+            if any(spec != specs[0] for spec in specs):
+                raise ValueError("Different producer KV formats across ranks")
+            self.registration = specs[0]
 
     def register_kv_caches(self, caches):
         worker = self._get_worker()
@@ -172,7 +185,13 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
             raise RuntimeError("HiSparse PD caches are already registered")
         transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
         super().register_kv_caches(caches)
-        _PRODUCER_FORMATS[self.instance] = describe(transfer, self.main, self.prefix, self.pool_gva)
+        info = describe(transfer, self.main, self.prefix, self.pool_gva)
+        if self.remote:
+            self.server = RankServer(
+                endpoint(self._vllm_config, worker.pool.tp_rank), {"describe": lambda *, deadline: info}
+            )
+        else:
+            _PRODUCER_FORMATS[self.instance] = info
 
     def wait_for_save(self):
         worker = self._get_worker()
@@ -181,7 +200,7 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         requests = tuple(worker.handoff_requests)
         worker.handoff_requests.clear()
         super().wait_for_save()
-        if not requests:
+        if not requests or (getattr(self, "tp", 1) > 1 and worker.pool.tp_rank != 0):
             return
         io = worker.transfer.io
         store = io.backend.store
@@ -189,6 +208,9 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         try:
             for request in requests:
                 keys = worker._plans(request, tail_only=False, writing=True, keys_only=True)
+                # #21000 repeats a key once per logical receiver. Here TP0
+                # releases a single handoff hold after all ranks report.
+                keys = list(dict.fromkeys(keys))
                 if not keys or not all(io.batch_is_exist(list(keys))):
                     raise RuntimeError("Cannot hand off an unpublished PD object")
                 pin(store, keys, int(request.handoff_ttl_s * 1000))
@@ -200,8 +222,10 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
     def request_finished_all_groups(self, request, block_ids):
         delay, params = super().request_finished_all_groups(request, block_ids)
         if params is not None:
+            # Both Main and Indexer are replicated MLA, with one logical shard.
+            params["pool_pd_store_tp"] = 1
             params["hisparse_pd"] = dict(
-                _PRODUCER_FORMATS[self.instance],
+                self.registration if self.remote else _PRODUCER_FORMATS[self.instance],
                 model=self._vllm_config.model_config.model.split("/")[-1],
                 prompt=prompt_digest(request),
                 hash_block=self._get_scheduler().request_hash_block_size,
@@ -213,6 +237,8 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
 
     def shutdown(self):
         try:
+            if self.server is not None:
+                self.server.close()
             super().shutdown()
         finally:
             if self.worker is not None:

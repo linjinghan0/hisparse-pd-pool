@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Single-rank HiSparse PD loader with synchronous bulk Indexer import."""
+"""Replicated MLA HiSparse PD loader with synchronous bulk Indexer import."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ from vllm.v1.hisparse.host_pool_provider import HostPageSource
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, layout_id
 from vllm_ascend.hisparse.connector import HiSparseConnector as AscendHiSparseConnector
+from vllm_ascend.hisparse.memcache_ipc import ReplicatedScheduler, topology
+from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_pool import get_memcache_worker
 from vllm_ascend.hisparse.memcache_refs import page_ref
 
@@ -141,6 +143,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         (self.index_gid,) = [i for i, g in enumerate(kv_cache_config.kv_cache_groups) if g.role == "hisparse_indexer"]
         self.index_group = kv_cache_config.kv_cache_groups[self.index_gid]
         self.prefix = extra["cache_prefix"]
+        self.tp = topology(vllm_config)
         self.model = vllm_config.model_config.model.split("/")[-1]
         _, self.hash_block = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
         self.pending = {}
@@ -151,6 +154,16 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
 
     def bind_kv_cache_manager(self, kv_cache_manager):
         super().bind_kv_cache_manager(kv_cache_manager)
+        provider = self.connector_scheduler.coordinator.provider_block_pool.provider
+        if isinstance(provider, ReplicatedScheduler):
+            spec = provider.description
+            self.expected_layout = spec["pd_layout"]
+            self.main = MainKVLayout(spec["block"], spec["width"], tuple(spec["layers"]))
+        else:
+            self.expected_layout = provider.worker.pd_layout
+            self.main = provider.worker.binding.layout
+        if not self.expected_layout:
+            raise RuntimeError("Missing registered HiSparse layouts")
         # A standalone connector has no MultiConnector to select the source.
         kv_cache_manager.get_load_connector = lambda request: self
 
@@ -158,6 +171,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         super().register_kv_caches(kv_caches)
         worker = get_memcache_worker(self._vllm_config)
         self.handoff_releases = HandoffReleases(worker.store)
+        self.leader = worker.rank == 0
         self.indexer = IndexerDestination(
             self.index_group, kv_caches, self._vllm_config.compilation_config.static_forward_context
         )
@@ -191,13 +205,12 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
         if not (request.kv_transfer_params or {}).get("do_remote_prefill"):
             return 0, False
-        worker = get_memcache_worker(self._vllm_config)
         try:
             source = decode_handoff(
                 request,
                 model=self.model,
-                expected_layout=worker.pd_layout,
-                main=worker.binding.layout,
+                expected_layout=self.expected_layout,
+                main=self.main,
                 index_block=self.index_group.block_size,
                 hash_block=self.hash_block,
             )
@@ -257,24 +270,39 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.releases.clear()
         return _Metadata(**vars(base), imports=imports, releases=releases)
 
+    tp = 1
+    leader = True
+
+    def _release_handoff(self, source):
+        if self.leader:
+            self.handoff_releases.release(source, tuple(dict.fromkeys(source.keys)))
+
     def start_load_kv(self, forward_context, **kwargs):
         worker = get_memcache_worker(self._vllm_config)
         metadata = self._get_connector_metadata()
         for source in metadata.releases:
-            self.handoff_releases.release(source, source.keys)
+            self._release_handoff(source)
         for job in metadata.imports:
+            failed = False
             try:
                 worker.binding.check_live()
                 torch.npu.current_stream(worker.binding.transfer.device).synchronize()
                 self.indexer.load(worker.store, job)
-                self._import_writable(worker, job)
+                if self.leader:
+                    self._import_writable(worker, job)
             except Exception:
                 logger.exception("HiSparse PD import failed for %s", job.request_id)
+                failed = True
+            if self.tp > 1:
+                from vllm.distributed import get_tp_group
+
+                # All Indexer destinations and the owner-only tail must be ready.
+                errors = torch.tensor([int(failed)], dtype=torch.int32, device="cpu")
+                get_tp_group().cpu_all_reduce_(errors)
+                failed = bool(errors[0])
+            if failed:
                 self.results.failed_recving.add(job.request_id)
-            finally:
-                # The synchronous copies are finished. Direct Main views have
-                # their own read protection until R2 retires the generation.
-                self.handoff_releases.release(job.handoff, job.handoff.keys)
+            self._release_handoff(job.handoff)
             self.results.finished_recving.add(job.request_id)
         super().start_load_kv(forward_context, **kwargs)
 

@@ -168,6 +168,7 @@ def ensure_hisparse_prefetch_streams(forward_context: dict[str, Any]) -> None:
 
 
 class AscendHiSparseBackend(HiSparseBackend):
+    multi_worker_host_pool_providers = ("ascend_memcache",)
     stats_dtype = torch.int64
     # Verified for row and page D2H on the installed A5 runtime. Use this
     # conservative bound so the driver never receives an oversized batch.

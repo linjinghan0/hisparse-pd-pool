@@ -4,6 +4,7 @@
 
 import ctypes
 import unittest
+from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ except ModuleNotFoundError as exc:
         raise
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
+from vllm_ascend.hisparse.memcache_ipc import RankClient, ReplicatedScheduler
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
 from vllm_ascend.hisparse.memcache_refs import page_ref
 from vllm_ascend.hisparse.memcache_transfer import (
@@ -124,6 +126,39 @@ class TestMemCachePool(unittest.TestCase):
         global_ptr = torch.from_numpy(address)
         src, dst = (local, global_ptr) if write else (global_ptr, local)
         self.pool.copy(src, dst, torch.tensor([tensor.nbytes]), to_host=write)
+
+    def test_tp_owner_and_follower_share_storage_and_abort_a_failed_attachment(self):
+        temp = TemporaryDirectory(dir="/tmp")
+        self.addCleanup(temp.cleanup)
+        root = temp.name
+        other = MemCacheBinding(
+            self.transfer,
+            8,
+            4,
+            {"l0": 656, "l1": 656},
+            dram_pool_gva=self.store.POOL_GVA,
+            mapper=lambda g, n: self.store.map_device(g, n) + 0x800000,
+        )
+        follower = MemCacheWorker("follower", other, self.size, Mock())
+        follower.rank = 1
+        self.addCleanup(follower.close)
+        for rank, worker in enumerate((self.worker, follower)):
+            worker.path = f"{root}/{rank}"
+            worker.bind(self.size)
+            self.addCleanup(worker.server.close)
+        sched = ReplicatedScheduler([RankClient(f"{root}/{i}") for i in range(2)])
+        self.assertIs(sched.reserve_blocks((2, 5), 1, deadline()), Result.MAPPED)
+        self.assertEqual(len(self.store.live), 4)
+        self.assertEqual(self.pool.blocks[2].gva, other.blocks[2].gva)
+        self.assertNotEqual(self.pool.blocks[2].dva, other.blocks[2].dva)
+        sched.release_blocks(((2, 1), (5, 1)), deadline=deadline())
+        self.assertEqual(len(self.store.live), 2)
+        self.assertEqual(set(other.blocks), {0})
+        other.mapper = lambda g, n: self.store.map_device(g, n) + 0x800001
+        with self.assertRaisesRegex(RuntimeError, "Inconsistent aligned"):
+            sched.reserve_blocks((2,), 2, deadline())
+        sched.abort_reservation(2, may_be_live=False, deadline=deadline())
+        self.assertEqual(len(self.store.live), 2)
 
     def test_joined_origin_is_authoritative(self):
         origin = self.store.POOL_GVA
