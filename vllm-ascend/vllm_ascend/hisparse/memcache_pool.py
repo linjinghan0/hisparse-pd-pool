@@ -16,9 +16,10 @@ from uuid import uuid4
 
 import numpy as np
 import torch
-from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation
+from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation, HostViewProvider
 
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
+from vllm_ascend.hisparse.memcache_refs import PublishedPages, page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
 
 # Private writes remain unpublished. Limit a smoke-test session to the earliest
@@ -36,6 +37,7 @@ class _Block:
     dva: int
     page: int
     padding: int
+    borrowed: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,7 @@ class MemCacheBinding(HostKVBinding):
         self.object_bytes = self.layout.object_bytes
         self.layers = {name: MemCacheLayer(self, i * self.page_bytes) for i, name in enumerate(layers)}
         self.blocks: dict[int, _Block] = {}
+        self._aliases: dict[int, int] = {}
         self.max_pages = self.layout.max_pages
         # Fixed-size objects need only two neighbouring buckets for overlap checks.
         self._ranges: dict[str, dict[int, _Block]] = {"gva": {}, "dva": {}}
@@ -96,14 +99,18 @@ class MemCacheBinding(HostKVBinding):
         if self.transfer.failed or monotonic() >= self.deadline:
             raise RuntimeError("HiSparse MemCache mapping is unavailable or expiring")
 
-    def place(self, raw):
+    def place(self, raw, borrowed=()):
         """Compute aligned device pages without changing the engine's origin."""
         blocks = {}
         for i, (key, generation, gva, dva) in raw.items():
             if gva < self.pool_gva:
                 raise ValueError("MemCache object below the configured HiSparse page window")
-            physical, padding = self.layout.place(dva, self.base, null=i == 0)
-            blocks[i] = _Block(key, generation, gva, dva, physical, padding)
+            if i in borrowed:
+                physical = self.layout.mapped_page(gva, self.pool_gva, dva, self.base)
+                padding = self.layout.payload_gva(gva, self.pool_gva) - gva
+            else:
+                physical, padding = self.layout.place(dva, self.base, null=i == 0)
+            blocks[i] = _Block(key, generation, gva, dva, physical, padding, i in borrowed)
         for space, active in self._ranges.items():
             staged = {}
             for block in blocks.values():
@@ -112,12 +119,22 @@ class MemCacheBinding(HostKVBinding):
                 for j in (bucket - 1, bucket, bucket + 1):
                     other = active.get(j) or staged.get(j)
                     if other is not None and abs(getattr(other, space) - addr) < self.object_bytes:
+                        if (
+                            block.borrowed
+                            and other.borrowed
+                            and block.key == other.key
+                            and block.gva == other.gva
+                            and block.dva == other.dva
+                        ):
+                            continue
                         raise ValueError(f"Overlapping MemCache objects in {space}")
                 staged[bucket] = block
         return blocks
 
     def install(self, blocks):
         self.blocks.update(blocks)
+        for block in blocks.values():
+            self._aliases[block.gva] = self._aliases.get(block.gva, 0) + 1
         for space, index in self._ranges.items():
             for block in blocks.values():
                 index[getattr(block, space) // self.object_bytes] = block
@@ -127,27 +144,32 @@ class MemCacheBinding(HostKVBinding):
 
     def remove(self, logical):
         block = self.blocks.pop(logical)
+        self._aliases[block.gva] -= 1
+        if self._aliases[block.gva]:
+            return
+        del self._aliases[block.gva]
         for space, index in self._ranges.items():
             del index[getattr(block, space) // self.object_bytes]
 
     def copy(self, src, dst, sizes, *, to_host):
         self.check_live()
-        if not to_host:
-            # Private objects are not published to the Store's read tracker.
-            # Check ownership and page boundaries before requesting a direct read.
-            active = self._ranges["gva"]
-            for addr, size in zip(src.numpy().view(np.uint64).tolist(), sizes.tolist(), strict=True):
-                bucket = addr // self.object_bytes
-                for j in (bucket, bucket - 1):
-                    block = active.get(j)
-                    if block is None:
-                        continue
-                    offset = addr - block.gva - block.padding
-                    layer, start = divmod(offset, self.page_bytes)
-                    if 0 <= layer < len(self.layers) and 0 < size <= self.page_bytes - start:
-                        break
-                else:
-                    raise ValueError("MemCache read outside a live Host page")
+        # Covers raw descriptors from CoW and mirror paths as well as row_addresses.
+        active = self._ranges["gva"]
+        host = dst if to_host else src
+        for addr, size in zip(host.numpy().view(np.uint64).tolist(), sizes.tolist(), strict=True):
+            bucket = addr // self.object_bytes
+            for j in (bucket, bucket - 1):
+                block = active.get(j)
+                if block is None:
+                    continue
+                offset = addr - block.gva - block.padding
+                layer, start = divmod(offset, self.page_bytes)
+                if 0 <= layer < len(self.layers) and 0 < size <= self.page_bytes - start:
+                    if to_host and block.borrowed:
+                        raise RuntimeError("Cannot overwrite a borrowed Host page")
+                    break
+            else:
+                raise ValueError("MemCache DMA outside a live Host page")
         self.transfer.copy(src, dst, sizes, to_host=to_host)
 
     def _block(self, logical):
@@ -163,7 +185,8 @@ class MemCacheBinding(HostKVBinding):
     def validate_write(self, block_ids):
         self.check_live()
         for i in np.unique(block_ids):
-            self._block(i)
+            if self._block(i).borrowed:
+                raise RuntimeError("Cannot overwrite a borrowed Host page")
 
     def resolve_rows(self, layer_name, rows, counts):
         self.check_live()
@@ -213,6 +236,7 @@ class MemCacheWorker:
         self.size = size
         self.drain = drain
         self.store = binding.transfer.store
+        self.reads = PublishedPages(self.store, _WRITE_TTL_MS)
         self.prefix = uuid4().hex
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="HiSparsePool")
         self.pending: Future | None = None
@@ -250,6 +274,43 @@ class MemCacheWorker:
             self.discard(granted)
             raise
 
+    def borrow(self, ids, generation, candidates):
+        keys = [ref.key.decode() for ref in candidates.values()]
+        if any(page_ref(key) != ref for key, ref in zip(keys, candidates.values(), strict=True)):
+            raise ValueError("Mismatched published KV version")
+        # Protect the prefix before allocating private slots under memory pressure.
+        self.reads.acquire(keys)
+        private = {}
+        try:
+            size = self.binding.object_bytes
+            gvas = self.reads.addresses(keys, [size] * len(keys))
+            raw = {
+                i: (key, generation, gva, self.binding.mapper(gva, size))
+                for i, key, gva in zip(candidates, keys, gvas, strict=True)
+            }
+            remaining = tuple(i for i in ids if i not in candidates)
+            if remaining:
+                private = self.allocate(remaining, generation)
+                if private is None:
+                    self.reads.release(keys)
+                    return None
+                raw.update({i: (b.key, generation, b.gva, b.dva) for i, b in private.items()})
+            return self.binding.place(raw, candidates)
+        except BaseException:
+            try:
+                self.discard([b.key for b in (private or {}).values()])
+            finally:
+                self.reads.release(keys)
+            raise
+
+    def retire(self, blocks):
+        borrowed = [b.key for b in blocks if b.borrowed]
+        try:
+            self.discard([b.key for b in blocks if not b.borrowed])
+        finally:
+            if borrowed:
+                self.reads.release(borrowed)
+
     def discard(self, keys):
         if keys:
             # Abort private writes. Never publish partially populated objects.
@@ -261,7 +322,7 @@ class MemCacheWorker:
     def discard_late(self, future):
         result = future.result()
         if result:
-            self.discard([b.key for b in result.values()])
+            self.retire(result.values())
 
     def flush(self, deadline):
         if self.pending is not None:
@@ -285,14 +346,15 @@ class MemCacheWorker:
                 self.pending.result()
         finally:
             try:
-                self.discard([b.key for b in self.binding.blocks.values()])
+                self.retire(self.binding.blocks.values())
             finally:
                 self.binding.blocks.clear()
                 self.binding._ranges.clear()
+                self.binding._aliases.clear()
                 self.store.close()
 
 
-class MemCacheScheduler:
+class MemCacheScheduler(HostViewProvider):
     call_timeout_s = 0.1
 
     def __init__(self, worker):
@@ -306,6 +368,15 @@ class MemCacheScheduler:
         self.last_ids = ()
 
     def reserve_blocks(self, block_ids, generation, deadline):
+        return self._reserve(block_ids, generation, deadline, {})
+
+    def reserve_blocks_with_views(self, block_ids, generation, deadline, *, candidates):
+        if not candidates.keys() <= set(block_ids):
+            raise ValueError("Unexpected Host view candidate")
+        result = self._reserve(block_ids, generation, deadline, dict(candidates))
+        return dict(candidates) if result is HostPoolReservation.MAPPED else result
+
+    def _reserve(self, block_ids, generation, deadline, candidates):
         worker = self.worker
         binding = worker.binding
         if self.closed or worker.closed or binding.transfer.failed:
@@ -327,7 +398,10 @@ class MemCacheScheduler:
         binding.check_live()
         if monotonic() >= deadline:
             return HostPoolReservation.RETRY
-        future = worker.executor.submit(worker.allocate, block_ids, generation)
+        if candidates:
+            future = worker.executor.submit(worker.borrow, block_ids, generation, candidates)
+        else:
+            future = worker.executor.submit(worker.allocate, block_ids, generation)
         try:
             grant = future.result(timeout=max(0, deadline - monotonic()))
         except FutureTimeout:
@@ -365,7 +439,7 @@ class MemCacheScheduler:
         if matching:
             for i in matching:
                 worker.binding.remove(i)
-            worker.pending = worker.executor.submit(worker.discard, [b.key for b in matching.values()])
+            worker.pending = worker.executor.submit(worker.retire, tuple(matching.values()))
             if not abort:
                 worker.flush(deadline)
 

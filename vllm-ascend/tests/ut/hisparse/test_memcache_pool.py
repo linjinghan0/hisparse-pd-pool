@@ -20,6 +20,7 @@ except ModuleNotFoundError as exc:
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
+from vllm_ascend.hisparse.memcache_refs import page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
 
 
@@ -174,6 +175,51 @@ class TestMemCachePool(unittest.TestCase):
         for gva in (origin - 1, 2**64 - layout.object_bytes + 1):
             with self.subTest(gva=gva), self.assertRaisesRegex(ValueError, "object range"):
                 layout.payload_gva(gva, origin)
+
+    def published(self):
+        self.bind()
+        self.store.batch_alloc(["pub"], [self.pool.object_bytes], media=1, leaseTtlMs=1000)
+        gva, buffer = self.store.live["pub"]
+        self.store.batch_add_lease = Mock(return_value=[0])
+        self.store.batch_remove_lease = Mock(return_value=0)
+        self.store.batch_get_key_info = Mock(
+            return_value=[SimpleNamespace(size=lambda: len(buffer), type_list=lambda: [1], gva_list=lambda: [gva])]
+        )
+        return page_ref("pub")
+
+    def test_mixed_views_aliases_and_release(self):
+        ref = self.published()
+        grant = self.scheduler.reserve_blocks_with_views
+        self.assertEqual(grant((2, 5), 1, deadline(), candidates={2: ref}), {2: ref})
+        self.assertEqual(grant((7,), 2, deadline(), candidates={7: ref}), {7: ref})
+        self.assertEqual(self.pool.page_ids([2]), self.pool.page_ids([7]))
+        self.assertEqual(len(self.store.live), 3)  # null, shared and private
+        data = torch.arange(656, dtype=torch.int32).byte().view(1, 656)
+        with self.assertRaisesRegex(RuntimeError, "borrowed"):
+            self.copy("l0", 8, data, write=True)
+        self.copy("l0", 20, data, write=True)
+        self.scheduler.release_blocks(((2, 1), (5, 1)), deadline=deadline())
+        self.store.batch_remove_lease.assert_not_called()
+        self.copy("l0", 28, data, write=False)
+        self.scheduler.release_blocks(((7, 2),), deadline=deadline())
+        self.store.batch_remove_lease.assert_called_once_with(["pub"])
+        self.assertIn("pub", self.store.live)
+
+    def test_view_and_private_reservation_roll_back_together(self):
+        ref = self.published()
+        self.store.fail_last = True
+        grant = self.scheduler.reserve_blocks_with_views((1, 2, 3), 1, deadline(), candidates={1: ref})
+        self.assertIs(grant, Result.NO_CAPACITY)
+        self.assertEqual(set(self.pool.blocks), {0})
+        self.store.batch_remove_lease.assert_called_once_with(["pub"])
+        self.assertEqual(len(self.store.live), 2)
+        self.store.fail_last = False
+        original = self.pool.mapper
+        self.pool.mapper = lambda gva, size: original(gva, size) + 1
+        with self.assertRaisesRegex(ValueError, "padding"):
+            self.scheduler.reserve_blocks_with_views((1, 2), 2, deadline(), candidates={1: ref})
+        self.assertEqual(len(self.store.live), 2)
+        self.assertFalse(self.worker.reads.counts)
 
     def test_prefill_redirects_null_without_mutating_shared_plan(self):
         from vllm_ascend.hisparse import cache_ops
