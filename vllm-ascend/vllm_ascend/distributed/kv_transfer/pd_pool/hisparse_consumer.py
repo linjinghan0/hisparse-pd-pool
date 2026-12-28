@@ -15,6 +15,7 @@ from vllm.logger import logger
 from vllm.v1.core.kv_cache_utils import resolve_kv_cache_block_sizes
 from vllm.v1.hisparse.host_pool_provider import HostPageSource
 
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, layout_id
 from vllm_ascend.hisparse.connector import HiSparseConnector as AscendHiSparseConnector
 from vllm_ascend.hisparse.memcache_pool import get_memcache_worker
@@ -34,6 +35,7 @@ class _Import:
 @dataclass
 class _Metadata(HiSparseConnectorMetadata):
     imports: tuple[_Import, ...]
+    releases: tuple[Handoff, ...]
 
 
 class IndexerDestination:
@@ -117,6 +119,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.model = vllm_config.model_config.model.split("/")[-1]
         _, self.hash_block = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
         self.pending = {}
+        self.releases = []
         self.matches = {}
         self.results = KVConnectorTransferResults()
         super().__init__(vllm_config, role, kv_cache_config)
@@ -129,6 +132,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     def register_kv_caches(self, kv_caches):
         super().register_kv_caches(kv_caches)
         worker = get_memcache_worker(self._vllm_config)
+        self.handoff_releases = HandoffReleases(worker.store)
         self.indexer = IndexerDestination(
             self.index_group, kv_caches, self._vllm_config.compilation_config.static_forward_context
         )
@@ -172,7 +176,9 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         if match is None:
             return
         source, local = match
+        request.kv_transfer_params["do_remote_prefill"] = False
         if not num_external_tokens:
+            self.releases.append(source)
             return
         if local + num_external_tokens != source.tokens - 1:
             raise ValueError("Incomplete mandatory PD prefix")
@@ -186,17 +192,24 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             tuple(ids[self.index_gid]),
             frozenset(blocks.get_unhashed_block_ids_all_groups()[self.index_gid]),
         )
-        request.kv_transfer_params["do_remote_prefill"] = False
+
+    def has_pending_push_work(self):
+        return bool(self.pending or self.releases) or super().has_pending_push_work()
 
     def build_connector_meta(self, scheduler_output):
         base = super().build_connector_meta(scheduler_output)
         imports = tuple(self.pending.values())
         self.pending.clear()
-        return _Metadata(**vars(base), imports=imports)
+        releases = tuple(self.releases)
+        self.releases.clear()
+        return _Metadata(**vars(base), imports=imports, releases=releases)
 
     def start_load_kv(self, forward_context, **kwargs):
         worker = get_memcache_worker(self._vllm_config)
-        for job in self._get_connector_metadata().imports:
+        metadata = self._get_connector_metadata()
+        for source in metadata.releases:
+            self.handoff_releases.release(source, source.keys)
+        for job in metadata.imports:
             try:
                 worker.binding.check_live()
                 torch.npu.current_stream(worker.binding.transfer.device).synchronize()
@@ -205,6 +218,10 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             except Exception:
                 logger.exception("HiSparse PD import failed for %s", job.request_id)
                 self.results.failed_recving.add(job.request_id)
+            finally:
+                # The synchronous copies are finished. Direct Main views have
+                # their own read protection until R2 retires the generation.
+                self.handoff_releases.release(job.handoff, job.handoff.keys)
             self.results.finished_recving.add(job.request_id)
         super().start_load_kv(forward_context, **kwargs)
 
@@ -254,5 +271,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         return results
 
     def request_finished_all_groups(self, request, block_ids):
-        self.matches.pop(request.request_id, None)
+        match = self.matches.pop(request.request_id, None)
+        if match:
+            self.releases.append(match[0])
         return super().request_finished_all_groups(request, block_ids)

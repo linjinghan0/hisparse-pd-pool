@@ -47,7 +47,7 @@ def describe(transfer, main, prefix):
 
 @dataclass(frozen=True)
 class Handoff:
-    identity: str
+    handoff_id: str
     tokens: int
     main: tuple[str, ...]
     indexer: tuple[str, ...]

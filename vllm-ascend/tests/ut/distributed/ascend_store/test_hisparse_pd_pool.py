@@ -7,14 +7,25 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import HiSparseConnector, IndexerDestination, _Import
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import (
+    HiSparseConnector,
+    IndexerDestination,
+    _Import,
+    _Metadata,
+)
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, describe, layout_id
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import HiSparseProducerIO, _main_layout
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import (
+    HiSparsePoolProducerConnector,
+    HiSparseProducerIO,
+    _main_layout,
+)
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL
 
 from .test_shared_io import MemoryBackend
@@ -178,3 +189,51 @@ class TestHiSparseProducer(unittest.TestCase):
             self.assertEqual(target[start + 70 * 656], 0)
         reads.release.assert_called_once_with([src_key])
         self.assertEqual(source, self.store.objects[src_key].raw)
+
+    def test_publication_before_pin_and_partial_failure_rollback(self):
+        connector = object.__new__(HiSparsePoolProducerConnector)
+        request = SimpleNamespace(handoff_ttl_s=60)
+        store = self.store
+        # The baseline wrapper and the Store must not both add references.
+        wrapper = Mock(store=store)
+        io = SimpleNamespace(backend=wrapper, batch_is_exist=lambda keys: store.batch_is_readable(keys))
+        worker = Mock(transfer=SimpleNamespace(io=io), handoff_requests=[request])
+        connector.worker = worker
+        worker._plans.return_value = ("main", "index")
+        worker.finish.side_effect = lambda: store.readable.update(("main", "index"))
+        connector.wait_for_save()
+        wrapper.soft_pin_add.assert_not_called()
+        self.assertEqual(store.soft_pins, {"main": 1, "index": 1})
+        worker.handoff_requests.append(request)
+        with patch.object(store, "soft_pin_add", return_value=[0, -1]), patch.object(store, "soft_pin_dec") as dec:
+            dec.return_value = [0]
+            with self.assertRaisesRegex(RuntimeError, "soft pin failed"):
+                connector.wait_for_save()
+            dec.assert_called_once_with(["main"])
+
+    def test_failed_indexer_reported_once_and_handoff_released_once(self):
+        connector = object.__new__(HiSparseConnector)
+        source = Handoff("id", 129, ("main",), ("index",), 128)
+        self.store.readable.update(source.keys)
+        self.store.soft_pin_add(source.keys, 5000)
+        connector.handoff_releases = HandoffReleases(self.store)
+        connector._vllm_config = Mock()
+        connector.results = KVConnectorTransferResults()
+        connector.indexer = Mock()
+        connector.indexer.load.side_effect = RuntimeError("index failure")
+        connector.connector_worker = Mock()
+        job = _Import("req", source, (2,), (), (1,), frozenset({1}))
+        connector._connector_metadata = _Metadata(None, (), (), {}, False, {}, (job,), ())
+        with (
+            patch("vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer.get_memcache_worker"),
+            patch.object(torch, "npu", Mock(), create=True),
+        ):
+            connector.start_load_kv(None)
+        self.assertEqual(self.store.soft_pins, {})
+        self.store.soft_pin_add(source.keys, 5000)
+        connector.handoff_releases.release(source, source.keys)
+        self.assertEqual(self.store.soft_pins, {"main": 1, "index": 1})
+        results = connector.get_transfer_results(set())
+        self.assertEqual(results.finished_recving, {"req"})
+        self.assertEqual(results.failed_recving, {"req"})
+        self.assertEqual(connector.get_transfer_results(set()).finished_recving, set())

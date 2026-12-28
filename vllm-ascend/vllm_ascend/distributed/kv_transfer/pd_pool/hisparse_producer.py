@@ -15,6 +15,7 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemcacheStoreLayoutIO,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
@@ -155,6 +156,29 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
         super().register_kv_caches(caches)
         _PRODUCER_FORMATS[self.instance] = describe(transfer, self.main, self.prefix)
+
+    def wait_for_save(self):
+        worker = self._get_worker()
+        # Consume the handoffs here so the baseline backend's mock add never
+        # overlaps the real Store call, even when the backend later gains pinning.
+        requests = tuple(worker.handoff_requests)
+        worker.handoff_requests.clear()
+        super().wait_for_save()
+        if not requests:
+            return
+        io = worker.transfer.io
+        store = io.backend.store
+        protected = []
+        try:
+            for request in requests:
+                keys = worker._plans(request, tail_only=False, writing=True, keys_only=True)
+                if not keys or not all(io.batch_is_exist(list(keys))):
+                    raise RuntimeError("Cannot hand off an unpublished PD object")
+                pin(store, keys, int(request.handoff_ttl_s * 1000))
+                protected.extend(keys)
+        except Exception:
+            unpin(store, protected)
+            raise
 
     def request_finished_all_groups(self, request, block_ids):
         delay, params = super().request_finished_all_groups(request, block_ids)
