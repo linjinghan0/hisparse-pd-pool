@@ -17,6 +17,7 @@ from vllm.v1.hisparse.host_pool_provider import HostPageSource
 
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, layout_id
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import Format, Save, plan_saves, publish
 from vllm_ascend.hisparse.connector import HiSparseConnector as AscendHiSparseConnector
 from vllm_ascend.hisparse.memcache_ipc import ReplicatedScheduler, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
@@ -38,6 +39,7 @@ class _Import:
 class _Metadata(HiSparseConnectorMetadata):
     imports: tuple[_Import, ...]
     releases: tuple[Handoff, ...]
+    saves: tuple[Save, ...] = ()
 
 
 class IndexerDestination:
@@ -69,10 +71,10 @@ class IndexerDestination:
         self.signature = tuple(signature)
         self.regions = {}
 
-    def register(self, store):
+    def register(self, store, resident=()):
         """Register each backing storage once, including aliased K/scale views."""
         try:
-            for part in self.parts:
+            for part in (*self.parts, *resident):
                 storage = part.untyped_storage()
                 address, size = storage.data_ptr(), storage.nbytes()
                 if address in self.regions:
@@ -93,6 +95,22 @@ class IndexerDestination:
             except Exception:
                 logger.exception("Indexer buffer release failed")
 
+    def descriptors(self, block_id, offset, rows):
+        if block_id <= 0 or offset < 0 or rows <= 0 or offset + rows > self.block:
+            raise ValueError("Invalid Indexer chunk")
+        ptrs, lengths = [], []
+        for tensor in self.parts:
+            pos = block_id * self.block + offset
+            remaining = rows
+            while remaining:
+                kernel, row = divmod(pos, tensor.shape[1])
+                count = min(remaining, tensor.shape[1] - row)
+                ptrs.append(tensor[kernel, row].data_ptr())
+                lengths.append(count * tensor.shape[-1] * tensor.element_size())
+                pos += count
+                remaining -= count
+        return ptrs, lengths
+
     def load(self, store, job: _Import):
         keys, addresses, sizes = [], [], []
         source = job.handoff
@@ -106,18 +124,8 @@ class IndexerDestination:
                 continue
             if block_id <= 0:
                 raise ValueError("Null Indexer destination")
-            ptrs, lengths = [], []
             rows = min(source.index_block, source.tokens - start)
-            for tensor in self.parts:
-                pos = block_id * self.block + offset
-                remaining = rows
-                while remaining:
-                    kernel, row = divmod(pos, tensor.shape[1])
-                    count = min(remaining, tensor.shape[1] - row)
-                    ptrs.append(tensor[kernel, row].data_ptr())
-                    lengths.append(count * tensor.shape[-1] * tensor.element_size())
-                    pos += count
-                    remaining -= count
+            ptrs, lengths = self.descriptors(block_id, offset, rows)
             keys.append(key)
             addresses.append(ptrs)
             sizes.append(lengths)
@@ -146,6 +154,11 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         self.tp = topology(vllm_config)
         self.model = vllm_config.model_config.model.split("/")[-1]
         _, self.hash_block = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
+        self.publish_decode = extra.get("publish_decode", True)
+        if type(self.publish_decode) is not bool:
+            raise ValueError("publish_decode must be a boolean")
+        self.formats = {}
+        self.cursors = {}
         self.pending = {}
         self.releases = []
         self.matches = {}
@@ -178,7 +191,18 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         worker.pd_layout = layout_id(
             self.prefix, worker.binding.layout, self.indexer.signature, worker.binding.pool_gva
         )
-        self.indexer.register(worker.store)
+        self.main_views = {}
+        if self.leader and self.publish_decode:
+            core = self.connector_worker
+            self.main_views = {
+                name: (handle.runtime.device_group_index, view)
+                for name, handle, view in zip(
+                    core.cache_layer_names, core.cache_handles, core.device_caches, strict=True
+                )
+            }
+            if tuple(self.main_views) != worker.binding.layout.layers:
+                raise ValueError("Unexpected resident layer order")
+        self.indexer.register(worker.store, [view for _, view in self.main_views.values()])
         self.index_store = worker.store
 
     def shutdown(self):
@@ -220,6 +244,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             self.matches.pop(request.request_id, None)
             logger.warning("Rejected incompatible HiSparse PD handoff for %s", request.request_id)
             return 0, False
+        self.formats[request.request_id] = Format.from_groups(request.kv_transfer_params["hisparse_pd"]["groups"])
         self.matches[request.request_id] = (source, num_computed_tokens)
         # R2's pending-import path accepts a partial last page and restores Resident
         # on completion. The worker itself performs one synchronous receive.
@@ -262,13 +287,53 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     def has_pending_push_work(self):
         return bool(self.pending or self.releases) or super().has_pending_push_work()
 
+    def _plan_publications(self, output):
+        if not self.publish_decode or not output.num_scheduled_tokens:
+            return ()
+        starts = {req.req_id: req.num_computed_tokens for req in output.scheduled_new_reqs}
+        cached = output.scheduled_cached_reqs
+        starts.update(zip(cached.req_ids, cached.num_computed_tokens, strict=True))
+        scheduler = self.connector_scheduler
+        plans = []
+        for rid, count in output.num_scheduled_tokens.items():
+            fmt = self.formats.get(rid)
+            if fmt is None:
+                continue
+            req = scheduler.requests[rid]
+            # Async scheduling can run ahead of the hashes confirmed by the
+            # engine. Retry those boundaries on the next scheduled step.
+            end = min(starts[rid] + count, req.num_tokens, len(req.block_hashes) * self.hash_block)
+            cursor = self.cursors.get(rid, req.num_prompt_tokens)
+            if end <= cursor:
+                continue
+            plans.extend(
+                plan_saves(
+                    req,
+                    fmt,
+                    cursor,
+                    end,
+                    scheduler.coordinator,
+                    output.kv_connector_block_state,
+                    self.index_gid,
+                    self.index_group.block_size,
+                    self.model,
+                    self.hash_block,
+                )
+            )
+            self.cursors[rid] = end
+        return tuple(plans)
+
     def build_connector_meta(self, scheduler_output):
         base = super().build_connector_meta(scheduler_output)
         imports = tuple(self.pending.values())
         self.pending.clear()
         releases = tuple(self.releases)
         self.releases.clear()
-        return _Metadata(**vars(base), imports=imports, releases=releases)
+        saves = self._plan_publications(scheduler_output)
+        for rid in scheduler_output.finished_req_ids:
+            self.formats.pop(rid, None)
+            self.cursors.pop(rid, None)
+        return _Metadata(**vars(base), imports=imports, releases=releases, saves=saves)
 
     tp = 1
     leader = True
@@ -305,6 +370,22 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             self._release_handoff(job.handoff)
             self.results.finished_recving.add(job.request_id)
         super().start_load_kv(forward_context, **kwargs)
+
+    def finish_forward(self):
+        super().finish_forward()
+        saves = self._get_connector_metadata().saves
+        if not saves or not self.leader:
+            return
+        worker = get_memcache_worker(self._vllm_config)
+        # The resident source and Indexer buffers belong to the current
+        # step. Wait for their final writes before issuing synchronous SDMA.
+        torch.npu.current_stream(worker.binding.transfer.device).synchronize()
+        try:
+            publish(worker, saves, self.main_views, self.indexer)
+        except RuntimeError:
+            # Publishing is optional. A later prefix lookup must see every
+            # required component before it may credit a single token.
+            logger.exception("HiSparse decode prefix publication failed")
 
     @staticmethod
     def _import_writable(worker, job):
@@ -352,6 +433,8 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         return results
 
     def request_finished_all_groups(self, request, block_ids):
+        self.formats.pop(request.request_id, None)
+        self.cursors.pop(request.request_id, None)
         match = self.matches.pop(request.request_id, None)
         if match:
             self.releases.append(match[0])

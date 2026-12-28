@@ -37,6 +37,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import (
     HiSparseProducerIO,
     _main_layout,
 )
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import Family, Format, plan_saves, publish
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
 from vllm_ascend.hisparse.memcache_refs import page_ref
@@ -174,6 +175,57 @@ class TestHiSparseProducer(unittest.TestCase):
             torch.testing.assert_close(dst[4:6], src[2:4])
             torch.testing.assert_close(dst[2, :7], src[4, :7])
             self.assertTrue(torch.all(dst[2, 7:] == -1))
+
+    def test_decode_fills_prompt_tail_and_new_p_reads_it(self):
+        request = SimpleNamespace(request_id="r", num_prompt_tokens=71, num_tokens=129, block_hashes=[b"abc"])
+        fmt = Format(Family(0, self.layout.family, 128), Family(1, "index", 128))
+        state = SimpleNamespace(get_block_ids=lambda rid: ([], [1]))
+        coordinator = SimpleNamespace(
+            device_managers=[
+                SimpleNamespace(get_device_page=lambda rid, page: SimpleNamespace(block_id=1, is_null=False))
+            ]
+        )
+
+        def schedule(end):
+            return plan_saves(request, fmt, 71, end, coordinator, state, 1, 128, "model", 128)
+
+        self.assertFalse(schedule(127))
+        plans = schedule(128)
+        self.assertEqual(
+            [p.key for p in plans],
+            [self.layout.key(0, "616263"), fmt.indexer.key("model", request.block_hashes, 128, 128)],
+        )
+        views = {n: (0, t.contiguous().view(3, 128, 656)) for n, (t,) in self.caches.items()}
+        parts = [torch.arange(6 * 64 * w, dtype=torch.float32).view(6, 64, 1, w) for w in (8, 1)]
+        indexer = IndexerDestination(
+            SimpleNamespace(block_size=128, kv_cache_specs={"idx": self.spec}), {"idx": parts}, {}
+        )
+        store = self.store
+        # Use the native Store's call signatures around the CPU memory backend.
+        sdk = Mock(wraps=store)
+        sdk.batch_get_key_info.side_effect = lambda keys: [
+            store.batch_get_key_info([k])[0] if k in store.readable else None for k in keys
+        ]
+        sdk.batch_alloc.side_effect = lambda keys, sizes, media, leaseTtlMs: store.batch_alloc(keys, sizes, leaseTtlMs)
+        self.io.pool_gva = 1
+        worker = SimpleNamespace(binding=SimpleNamespace(layout=self.main, pool_gva=1, check_live=Mock()), store=sdk)
+        store.fail_copy = True
+        with self.assertRaisesRegex(RuntimeError, "DMA failed"):
+            publish(worker, plans, views, indexer)
+        self.assertFalse(store.readable)
+        store.fail_copy = False
+        publish(worker, plans, views, indexer)
+        publish(worker, plans, views, indexer)
+        self.assertEqual(sdk.batch_write_finish.call_count, 1)
+        load = self.io.begin(self.layout.objects(0, 2, "616263"), writing=False)
+        self.io.copy(load)
+        self.io.finish(load)
+        for (rows,) in self.caches.values():
+            torch.testing.assert_close(rows[4:6], rows[2:4], atol=0, rtol=0)
+        ptrs, sizes = indexer.descriptors(2, 0, 128)
+        self.assertEqual(store.get([plans[1].key], [ptrs], [sizes]), [0])
+        for part in parts:
+            torch.testing.assert_close(part[4:6], part[2:4])
 
     def test_noncompact_tail_and_private_replay(self):
         # A 71-token tail crosses the kernel-page boundary. D imports only 70
