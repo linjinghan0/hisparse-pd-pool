@@ -18,6 +18,7 @@ import numpy as np
 import torch
 from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservation
 
+from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
 
 # Private writes remain unpublished. Limit a smoke-test session to the earliest
@@ -75,13 +76,12 @@ class MemCacheBinding(HostKVBinding):
         self.num_blocks = num_blocks
         self.block_size = block_size
         self.row_bytes = next(iter(layers.values()))
-        self.page_bytes = self.row_bytes * block_size
-        # One allocation per logical block: [padding][layer 0]...[layer N][slack].
-        self.object_bytes = (len(layers) + 1) * self.page_bytes
+        self.layout = MainKVLayout(block_size, self.row_bytes, tuple(layers))
+        self.page_bytes = self.layout.page_bytes
+        self.object_bytes = self.layout.object_bytes
         self.layers = {name: MemCacheLayer(self, i * self.page_bytes) for i, name in enumerate(layers)}
         self.blocks: dict[int, _Block] = {}
-        # Device slot mapping gathers page numbers through fp32. Resolver rows are int32.
-        self.max_pages = min((2**31 - 1) // block_size, 2**24)
+        self.max_pages = self.layout.max_pages
         # Fixed-size objects need only two neighbouring buckets for overlap checks.
         self._ranges: dict[str, dict[int, _Block]] = {"gva": {}, "dva": {}}
         # Resolve once on this worker. The first allocation can be anywhere
@@ -98,20 +98,11 @@ class MemCacheBinding(HostKVBinding):
 
     def place(self, raw):
         """Compute aligned device pages without changing the engine's origin."""
-        page = self.page_bytes
-        base = self.base
         blocks = {}
         for i, (key, generation, gva, dva) in raw.items():
-            if gva < self.pool_gva or dva < base:
+            if gva < self.pool_gva:
                 raise ValueError("MemCache object below the configured HiSparse page window")
-            padding = (base - dva) % page
-            # Page ID 0 is a sentinel in Resolve. A real object can start at
-            # the pool origin even when the R2 null block lives elsewhere.
-            if i != 0 and dva == base:
-                padding = page
-            physical = (dva + padding - base) // page
-            if physical >= self.max_pages:
-                raise ValueError("MemCache DVA falls outside the fixed HiSparse page window")
+            physical, padding = self.layout.place(dva, self.base, null=i == 0)
             blocks[i] = _Block(key, generation, gva, dva, physical, padding)
         for space, active in self._ranges.items():
             staged = {}

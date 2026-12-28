@@ -156,6 +156,25 @@ class TestMemCachePool(unittest.TestCase):
         self.assertEqual(self.pool.base, self.store.POOL_DVA)
         self.assertEqual(self.pool.blocks[0], null)
 
+    def test_published_padding_is_shared_across_device_windows(self):
+        layout = self.pool.layout
+        origin = self.store.POOL_GVA
+        base = self.store.POOL_DVA
+        page = layout.page_bytes
+        for offset, expected in ((0, 1), (1, 1), (page, 1), (5 * page + 71, 6)):
+            with self.subTest(offset=offset):
+                payload = layout.payload_gva(origin + offset, origin)
+                self.assertEqual(payload, origin + expected * page)
+                # A consumer may map the object at a different page index.
+                index = layout.mapped_page(origin + offset, origin, base + offset, base)
+                self.assertEqual(base + index * page, base + payload - origin)
+        self.assertEqual(layout.mapped_page(origin + 1, origin, base + page + 1, base), 2)
+        with self.assertRaisesRegex(ValueError, "padding"):
+            layout.mapped_page(origin + 1, origin, base + 2, base)
+        for gva in (origin - 1, 2**64 - layout.object_bytes + 1):
+            with self.subTest(gva=gva), self.assertRaisesRegex(ValueError, "object range"):
+                layout.payload_gva(gva, origin)
+
     def test_prefill_redirects_null_without_mutating_shared_plan(self):
         from vllm_ascend.hisparse import cache_ops
 
