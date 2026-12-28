@@ -16,7 +16,7 @@ import torch
 
 # Values from MemFabric Hybrid's hybm_def.h, distinct from BM memory types.
 _DEVICE = 1
-_HOST = 2
+_GET_DATA_FOR_LAYER_WISE = 1  # mmc_def.h, private writes are not READABLE yet.
 
 
 class MemFabricMapper:
@@ -37,18 +37,15 @@ class MemFabricMapper:
         status = self._translate(gva, kind, ctypes.byref(result))
         return result.value if status == 0 else 0
 
-    def __call__(self, gva: int, size: int) -> tuple[int, int | None]:
-        """A single Store object must be linear on the device. A CPU alias is optional."""
+    def __call__(self, gva: int, size: int) -> int:
+        """Check that the object endpoints map linearly into device VA."""
         if not 0 < gva <= (1 << 64) - size or size <= 0:
             raise ValueError("Invalid MemCache object range")
         last = gva + size - 1
         device = self._lookup(gva, _DEVICE)
         if not 0 < device <= (1 << 63) - size or self._lookup(last, _DEVICE) != device + size - 1:
-            raise RuntimeError("MemCache layer has no contiguous device mapping for native HiSparse Gather")
-        host = self._lookup(gva, _HOST)
-        if not 0 < host <= (1 << 63) - size or self._lookup(last, _HOST) != host + size - 1:
-            return device, None
-        return device, host
+            raise RuntimeError("MemCache block has no contiguous device mapping for native HiSparse Gather")
+        return device
 
 
 class MemCacheTransfer:
@@ -83,6 +80,7 @@ class MemCacheTransfer:
                 local_rows.numpy().view(np.uint64).tolist(),
                 sizes.tolist(),
                 direct=0 if to_host else 1,  # SMEMB_COPY_L2G / SMEMB_COPY_G2L
+                flag=0 if to_host else _GET_DATA_FOR_LAYER_WISE,
             )
             if status != 0:
                 raise RuntimeError(f"MemCache batch_copy failed ({status})")

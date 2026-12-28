@@ -4,5 +4,6 @@ entries:
     text: >-
       HiSparse users testing the vLLM R2 provider API on a single Ascend A3
       worker can select `ascend_memcache` in eager mode to use the existing
-      Gather kernel with MemCache DRAM. The worker reserves one contiguous
-      object per layer. The default Host tensor path is unchanged.
+      Gather kernel with MemCache DRAM. The worker allocates one object per
+      logical block on demand and translates only the Host block table.
+      The default Host tensor path is unchanged.

@@ -4,6 +4,7 @@
 
 import ctypes
 import unittest
+from threading import Event
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -27,6 +28,7 @@ class CpuStore:
 
     def __init__(self):
         self.live = {}
+        self.serial = 0
         self.fail_last = False
         self.closed = False
 
@@ -36,8 +38,9 @@ class CpuStore:
             if self.fail_last and key == keys[-1]:
                 addresses.append(0)
                 continue
-            # Deliberately include a high-bit GVA and uneven gaps between layers.
-            gva = 2**63 + 128 + len(self.live) * 0x100040
+            # Deliberately include a high-bit GVA and uneven gaps between objects.
+            gva = 2**63 + 128 + self.serial * 0x100040
+            self.serial += 1
             self.live[key] = (gva, ctypes.create_string_buffer(size))
             addresses.append(gva)
         return addresses
@@ -55,7 +58,9 @@ class CpuStore:
                 return gva - 2**63 + 0x400000, ctypes.addressof(buf) + gva - base
         raise AssertionError("Out-of-range GVA")
 
-    def batch_copy(self, gvas, local, sizes, *, direct):
+    def batch_copy(self, gvas, local, sizes, *, direct, flag):
+        if flag != direct:
+            raise AssertionError("Only private G2L requires the layer-wise read flag")
         for gva, ptr, size in zip(gvas, local, sizes, strict=True):
             _, host = self.aliases(gva, size)
             if direct == 0:
@@ -85,9 +90,11 @@ class TestMemCachePool(unittest.TestCase):
         self.addCleanup(device.stop)
         self.store = CpuStore()
         self.transfer = MemCacheTransfer(self.store, torch.device("cpu"))
-        self.pool = MemCacheBinding(self.transfer, 8, 4, {"l0": 8, "l1": 656})
-        self.size = (8 + 656) * 8 * 4
-        self.worker = MemCacheWorker("test", self.pool, self.size, self.stream.synchronize, self.store.aliases)
+        self.pool = MemCacheBinding(self.transfer, 8, 4, {"l0": 656, "l1": 656})
+        self.size = (656 + 656) * 8 * 4
+        self.worker = MemCacheWorker(
+            "test", self.pool, self.size, self.stream.synchronize, lambda gva, size: self.store.aliases(gva, size)[0]
+        )
         self.addCleanup(self.worker.close)
 
     def bind(self):
@@ -102,26 +109,70 @@ class TestMemCachePool(unittest.TestCase):
         local = torch.tensor([tensor.data_ptr()])
         global_ptr = torch.from_numpy(address)
         src, dst = (local, global_ptr) if write else (global_ptr, local)
-        self.transfer.copy(src, dst, torch.tensor([tensor.nbytes]), to_host=write)
+        self.pool.copy(src, dst, torch.tensor([tensor.nbytes]), to_host=write)
 
-    def test_zero_copy_mirror_restore_and_cow(self):
+    def test_dynamic_pages_and_original_address_formula(self):
+        self.pool = MemCacheBinding(self.transfer, 8, 128, {"l0": 656, "l1": 656})
+        self.size = 8 * 128 * 656 * 2
+        self.worker.binding = self.pool
+        self.worker.size = self.size
+        self.bind()
+        self.assertIs(self.worker.bind(self.size), self.pool)
+        self.assertEqual(list(self.pool.blocks), [0])
+        self.assertEqual(len(self.store.live), 1)
+        self.reserve((2, 7))
+        self.assertEqual(len(self.store.live), 3)
+        self.assertEqual(self.pool.page_ids((0,)), [0])
+        a, b = self.pool.page_ids((2, 7))
+        self.assertGreater(b, a + 1)
+        self.assertEqual(self.pool.page_bytes, 83968)
+        for logical, page in ((2, a), (7, b)):
+            obj = self.pool.blocks[logical]
+            self.assertGreater(obj.padding, 0)
+            self.assertLess(obj.padding, self.pool.page_bytes)
+            for name, layer in self.pool.layers.items():
+                for token in (0, 127):
+                    gva = self.pool.row_addresses(name, np.array([logical * 128 + token]), 1, 128)
+                    dva, _ = self.store.aliases(gva.view(np.uint64).item(), 656)
+                    self.assertEqual(layer.device_ptr + (page * 128 + token) * 656, dva)
+
+    def test_host_table_staging(self):
+        from vllm_ascend.worker.v2.block_table import AscendBlockTables
+
         self.bind()
         self.reserve()
-        self.assertIs(self.worker.bind(self.size), self.pool)
-        self.assertEqual(len(self.store.live), 2)
-        for name, width in self.pool.widths.items():
-            layer = self.pool.layers[name]
-            host = layer.host_view(torch.int8)
-            self.assertEqual(host.data_ptr(), layer.host_address)
-            self.assertEqual(host._hisparse_registration.address_of(host[9:]), layer.device_ptr + 9 * width)
-            self.assertEqual(host.shape, (32, width))
+        table = AscendBlockTables.__new__(AscendBlockTables)
+        table.block_sizes = [4, 4, 4]
+        table.cp_size = 1
+        table.num_kv_cache_groups = 3
+        table.num_blocks = SimpleNamespace(np=np.zeros((3, 1), dtype=np.int32))
+        table.block_tables = [Mock(gpu=torch.empty((1, 8))) for _ in range(3)]
+        table.bind_host_page_mapper(1, self.pool)
+        ids = ([3], [0, 2], [8])
+        table.append_block_ids(0, ids, overwrite=True)
+        self.assertEqual(ids[1], [0, 2])
+        table.block_tables[0].stage_write.assert_called_once_with(0, 0, [3])
+        table.block_tables[1].stage_write.assert_called_once_with(0, 0, self.pool.page_ids([0, 2]))
+        table.block_tables[2].stage_write.assert_called_once_with(0, 0, [8])
+        table.append_block_ids(0, ([], [5], []), overwrite=False)
+        table.block_tables[1].stage_write.assert_called_with(0, 2, self.pool.page_ids([5]))
+        with self.assertRaisesRegex(RuntimeError, "Unreserved"):
+            table.append_block_ids(0, ([], [4], []), overwrite=True)
+        table.redirect_writes_to_null_block = True
+        table.append_block_ids(0, ([], [4], []), overwrite=True)
+        table.block_tables[1].stage_write.assert_called_with(0, 0, [0])
+
+    def test_mirror_restore_and_cow(self):
+        self.bind()
+        self.reserve()
+        width = self.pool.row_bytes
+        for name in self.pool.layers:
             self.copy(name, 8, torch.full((4, width), 3, dtype=torch.int8), write=True)
             self.copy(name, 9, torch.full((1, width), 42, dtype=torch.int8), write=True)
-            self.assertEqual(host[8:12, -1].tolist(), [3, 42, 3, 3])
         event = Mock()
         self.pool.copy_blocks([SimpleNamespace(src_block_id=2, dst_block_id=5)], event)
         event.synchronize.assert_called_once()
-        for name, width in self.pool.widths.items():
+        for name in self.pool.layers:
             self.copy(name, 9, torch.full((1, width), 9, dtype=torch.int8), write=True)
             target = torch.empty((4, width), dtype=torch.int8)
             self.copy(name, 20, target, write=False)
@@ -133,9 +184,9 @@ class TestMemCachePool(unittest.TestCase):
         self.bind()
         self.reserve()
         layer = self.pool.layers["l1"]
-        host = layer.host_view(torch.int8)
+        a, b = self.pool.page_ids((2, 5))
         hot = torch.zeros((2, 6, 656), dtype=torch.int8)[:, :4]
-        src = torch.tensor([[9, 22, -1]], dtype=torch.int32)
+        src = torch.tensor([[a * 4 + 1, b * 4 + 2, -1]], dtype=torch.int32)
         dst = torch.tensor([[5, 1, -1]], dtype=torch.int32)
         counts = torch.tensor([2], dtype=torch.int32)
         mask = torch.tensor([[1, 0, 0]], dtype=torch.bool)
@@ -147,35 +198,29 @@ class TestMemCachePool(unittest.TestCase):
             patch.object(torch.Tensor, "cpu", side_effect=AssertionError("Plan returned to CPU")),
             patch.object(self.store, "batch_copy", side_effect=AssertionError("Gather used Store DMA")),
         ):
-            for view in (host, None):
-                with self.subTest(cpu_alias=view is not None):
-                    if view is not None:
-                        ops = cache_ops.HiSparseNPUOps(view._hisparse_registration)
-                    else:
-                        layer.host_address = None
-                        self.assertIsNone(layer.host_view(torch.int8))
-                        ops = cache_ops.HiSparseNPUOps(None, address_layer=layer)
-                    ops.hisparse_gather_compact(view, hot, src, dst, counts)
-                    ops.hisparse_gather_plan(view, hot, src, dst, mask)
-                    compact, masked = kernel.__getitem__.return_value.call_args_list[-2:]
-                    self.assertIs(compact.args[4], counts)
-                    self.assertIs(masked.args[5], mask)
-                    self.assertEqual(compact.kwargs["PARALLEL_COLUMNS"], 3)
-                    self.assertEqual(masked.kwargs["PARALLEL_COLUMNS"], 0)
-                    for call in (compact, masked):
-                        self.assertEqual(call.args[0], self.store.aliases(layer.gva, 1)[0])
-                        self.assertIs(call.args[2], src)
-                        self.assertIs(call.args[3], dst)
-                        self.assertEqual(call.kwargs["HOST_ROWS"], 32)
-                        self.assertEqual(call.kwargs["ROW_BYTES"], 656)
-                        self.assertEqual(call.kwargs["HOT_STRIDE_BYTES"], 6 * 656)
+            ops = cache_ops.HiSparseNPUOps(None, address_layer=layer)
+            ops.hisparse_gather_compact(None, hot, src, dst, counts)
+            ops.hisparse_gather_plan(None, hot, src, dst, mask)
+            compact, masked = kernel.__getitem__.return_value.call_args_list
+            self.assertIs(compact.args[4], counts)
+            self.assertIs(masked.args[5], mask)
+            self.assertEqual(compact.kwargs["PARALLEL_COLUMNS"], 3)
+            self.assertEqual(masked.kwargs["PARALLEL_COLUMNS"], 0)
+            for call in (compact, masked):
+                self.assertEqual(call.args[0], self.pool.base + self.pool.page_bytes)
+                self.assertIs(call.args[2], src)
+                self.assertIs(call.args[3], dst)
+                self.assertGreaterEqual(call.kwargs["HOST_ROWS"], (b + 1) * 4)
+                self.assertEqual(call.kwargs["ROW_BYTES"], 656)
+                self.assertEqual(call.kwargs["HOT_STRIDE_BYTES"], 6 * 656)
 
     def test_missing_device_map_rejects_whole_allocation(self):
-        self.worker.mapper = Mock(side_effect=[(0x1000, None), RuntimeError("unmapped")])
+        self.bind()
+        self.worker.mapper = Mock(side_effect=[0x800000, RuntimeError("unmapped")])
         with self.assertRaisesRegex(RuntimeError, "unmapped"):
-            self.worker.bind(self.size)
-        self.assertFalse(self.store.live)
-        self.assertFalse(self.pool.layers)
+            self.reserve()
+        self.assertEqual(len(self.store.live), 1)
+        self.assertEqual(list(self.pool.blocks), [0])
 
     def test_mapper_rejects_broken_device_span_and_never_fakes_host_alias(self):
         mapper = MemFabricMapper.__new__(MemFabricMapper)
@@ -185,31 +230,62 @@ class TestMemCachePool(unittest.TestCase):
         ):
             mapper(1000, 656)
         with patch.object(mapper, "_lookup", side_effect=[4096, 4096 + 655, 0]):
-            self.assertEqual(mapper(1000, 656), (4096, None))
+            self.assertEqual(mapper(1000, 656), 4096)
 
-    def test_partial_or_overlapping_layer_allocation_rolls_back(self):
+    def test_partial_overlapping_and_out_of_range(self):
+        self.bind()
         self.store.fail_last = True
-        with self.assertRaises(MemoryError):
-            self.worker.bind(self.size)
-        self.assertFalse(self.store.live)
+        self.assertIs(self.scheduler.reserve_blocks((2, 5), 1, deadline()), Result.NO_CAPACITY)
+        self.assertEqual(len(self.store.live), 1)
         self.store.fail_last = False
-        self.worker.mapper = lambda addr, size: (0x400000, None)
+        self.worker.mapper = lambda addr, size: 0x800000
         with self.assertRaisesRegex(ValueError, "Overlapping"):
-            self.worker.bind(self.size)
-        self.assertFalse(self.store.live)
+            self.reserve(generation=2)
+        for i, bad in enumerate(
+            (self.pool.base - 2 * self.pool.page_bytes, self.pool.base + self.pool.max_pages * self.pool.page_bytes), 3
+        ):
+            self.worker.mapper = Mock(return_value=bad)
+            with self.assertRaisesRegex(ValueError, "page window"):
+                self.reserve((2,), i)
+        self.assertEqual(len(self.store.live), 1)
+        self.assertEqual(list(self.pool.blocks), [0])
 
-    def test_generation_reuse_keeps_layer_mapping(self):
+    def test_generation_reuse_rebinds_page(self):
         self.bind()
         self.reserve((2,), 1)
+        first = self.pool.page_ids([2])
         self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
         self.reserve((2,), 2)
+        self.assertNotEqual(self.pool.page_ids([2]), first)
         self.scheduler.release_blocks(((2, 1), (0, 0)), deadline=deadline())
-        self.assertEqual(self.pool.generations[2], 2)
+        self.assertEqual(self.pool.blocks[2].generation, 2)
+        stale = self.pool.row_addresses("l1", np.array([8]), 1, 4)
         self.scheduler.release_blocks(((2, 2), (2, 2)), deadline=deadline())
-        self.assertEqual(self.pool.generations, {0: 0})
-        self.assertEqual(len(self.store.live), 2)
+        self.assertEqual(list(self.pool.blocks), [0])
+        self.assertEqual(len(self.store.live), 1)
         with self.assertRaises(RuntimeError):
             self.pool.row_addresses("l1", np.array([8]), 1, 4)
+        with self.assertRaisesRegex(ValueError, "outside a live"):
+            self.pool.copy(torch.from_numpy(stale), torch.tensor([16]), torch.tensor([656]), to_host=False)
+
+    def test_late_grant_is_discarded(self):
+        self.bind()
+        gate = Event()
+        mapper = self.worker.mapper
+
+        def delayed(gva, size):
+            gate.wait(2)
+            return mapper(gva, size)
+
+        self.worker.mapper = delayed
+        try:
+            self.assertIs(self.scheduler.reserve_blocks((2,), 1, monotonic() + 0.02), Result.RETRY)
+            self.scheduler.abort_reservation(1, may_be_live=False, deadline=deadline())
+        finally:
+            gate.set()
+        self.worker.flush(deadline())
+        self.assertEqual(list(self.pool.blocks), [0])
+        self.assertEqual(len(self.store.live), 1)
 
     def test_live_abort_and_shutdown(self):
         self.bind()
@@ -234,7 +310,9 @@ class TestMemCachePool(unittest.TestCase):
                 self.pool.row_addresses("l0", np.array([row]), count, 4)
         layer = self.pool.layers["l1"]
         src = self.pool.row_addresses("l1", np.array([9]), 1, 4)
-        self.assertEqual(src.view(np.uint64).item(), layer.gva + 9 * 656)
+        self.assertEqual(
+            src.view(np.uint64).item(), self.pool.blocks[2].gva + self.pool.blocks[2].padding + layer.offset + 656
+        )
         self.pool.deadline = 0
         with self.assertRaises(RuntimeError):
             _ = layer.device_ptr
@@ -259,10 +337,12 @@ class TestMemCachePool(unittest.TestCase):
         for ids, gen in [((3,), 3), ((4, 4), 4), ((0,), 5), ((8,), 6), ((1,), 2)]:
             with self.subTest(ids=ids), self.assertRaises(ValueError):
                 self.scheduler.reserve_blocks(ids, gen, deadline=deadline())
-        self.assertEqual(self.pool.generations, {0: 0, 3: 2})
+        self.assertEqual({i: b.generation for i, b in self.pool.blocks.items()}, {0: 0, 3: 2})
 
     def test_reject_unsupported_layout_and_dma(self):
         self.bind()
+        with self.assertRaisesRegex(ValueError, "uniform"):
+            MemCacheBinding(self.transfer, 8, 4, {"a": 8, "b": 656})
         with self.assertRaises(ValueError):
             self.worker.bind(128)
         runtime = SimpleNamespace(row_width=1, kv_dtype=torch.int32, hot=SimpleNamespace(block_size=4), rows_per_unit=1)

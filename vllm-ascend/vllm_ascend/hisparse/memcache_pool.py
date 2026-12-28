@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
-"""Single-worker R2 provider. Each layer owns one linear MemCache DRAM object.
+"""Dynamic Host blocks for the single-worker R2 MemCache provider.
 
-HiSparse's native Gather indexes a layer by base + row * row_bytes. Reserve
-the layer at bind time and recycle logical blocks locally. No second KV pool,
-per-token address translation, or per-block publication is needed for 1A.
+The scheduler and DMA keep logical IDs. Only the worker's Host attention
+table and its recycled-slot invalidations use the aligned device page IDs.
 """
 
 from __future__ import annotations
 
-import ctypes
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass
 from time import monotonic
 from uuid import uuid4
 
@@ -19,77 +20,153 @@ from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservati
 
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper
 
-# Private objects are never published. Leave time to drain before the SDK
-# write hold expires. Long-lived deployments need renewal before enabling this.
+# Private writes remain unpublished. Limit a smoke-test session to the earliest
+# possible hold deadline. TODO: renew holds before supporting long-lived engines.
 _WRITE_TTL_MS = 3_600_000
 _DRAIN_MARGIN_S = 60
 _SESSIONS: dict[str, MemCacheWorker] = {}
 
 
-class MemCacheLayer:
-    """A zero-copy layer and its device alias. Never cast GVA or DVA to a CPU pointer."""
+@dataclass(frozen=True)
+class _Block:
+    key: str
+    generation: int
+    gva: int
+    dva: int
+    page: int
+    padding: int
 
-    def __init__(self, binding, gva, row_bytes, mapper):
-        self.binding = binding
-        self.device = binding.transfer.device
-        self.rows = binding.num_blocks * binding.block_size
-        self.row_bytes = row_bytes
-        self.nbytes = self.rows * row_bytes
-        self.gva = gva
-        self._device_ptr, self.host_address = mapper(gva, self.nbytes)
+
+@dataclass(frozen=True)
+class MemCacheLayer:
+    binding: MemCacheBinding
+    offset: int
+
+    @property
+    def device(self):
+        return self.binding.transfer.device
+
+    @property
+    def row_bytes(self):
+        return self.binding.row_bytes
+
+    @property
+    def rows(self):
+        self.binding.check_live()
+        return self.binding.host_rows
 
     @property
     def device_ptr(self):
         self.binding.check_live()
-        return self._device_ptr
-
-    def host_view(self, dtype):
-        self.binding.check_live()
-        if self.host_address is None:
-            return None
-        if self.host_address % dtype.itemsize or self.row_bytes % dtype.itemsize:
-            raise ValueError("Misaligned MemCache Host view")
-        # The worker owns the Store object through the final device drain.
-        # The buffer only describes a verified, local CPU alias of that object.
-        buffer = (ctypes.c_uint8 * self.nbytes).from_address(self.host_address)
-        tensor = torch.frombuffer(buffer, dtype=torch.uint8).view(dtype).view(self.rows, -1)
-        tensor._hisparse_registration = self
-        return tensor
-
-    def address_of(self, tensor):
-        """Same contract as MappedHostTensor.address_of for genuine CPU aliases."""
-        if self.host_address is None or tensor.device.type != "cpu" or not tensor.is_contiguous():
-            raise ValueError("Expected a contiguous mapped MemCache CPU view")
-        offset = tensor.data_ptr() - self.host_address
-        if offset < 0 or offset + tensor.nbytes > self.nbytes:
-            raise ValueError("Host view is outside its MemCache layer")
-        return self.device_ptr + offset
+        return self.binding.base + self.offset
 
 
 class MemCacheBinding(HostKVBinding):
     def __init__(self, transfer, num_blocks: int, block_size: int, layers: dict[str, int]):
         if num_blocks < 2 or block_size <= 0 or not layers or min(layers.values()) <= 0:
             raise ValueError("Invalid HiSparse Host pool dimensions")
+        if len(set(layers.values())) != 1:
+            raise ValueError("Shared Resolve plans require uniform MemCache row widths")
         if num_blocks * block_size >= 2**31:
-            raise ValueError("HiSparse Gather requires int32 row indices")
+            raise ValueError("HiSparse logical rows must fit int32")
         self.transfer = transfer
         self.num_blocks = num_blocks
         self.block_size = block_size
-        self.widths = dict(layers)
-        self.layers: dict[str, MemCacheLayer] = {}
-        self.generations = {0: 0}  # R2 reserves its null block for the session.
+        self.row_bytes = next(iter(layers.values()))
+        self.page_bytes = self.row_bytes * block_size
+        # One allocation per logical block: [padding][layer 0]...[layer N][slack].
+        self.object_bytes = (len(layers) + 1) * self.page_bytes
+        self.layers = {name: MemCacheLayer(self, i * self.page_bytes) for i, name in enumerate(layers)}
+        self.blocks: dict[int, _Block] = {}
+        # Device slot mapping gathers page numbers through fp32. Resolver rows are int32.
+        self.max_pages = min((2**31 - 1) // block_size, 2**24)
+        # Fixed-size objects need only two neighbouring buckets for overlap checks.
+        self._ranges: dict[str, dict[int, _Block]] = {"gva": {}, "dva": {}}
+        self.base = 0
+        self.host_rows = block_size
         self.deadline = 0.0
 
     def check_live(self):
-        if not self.layers or self.transfer.failed or monotonic() >= self.deadline:
+        if self.transfer.failed or monotonic() >= self.deadline:
             raise RuntimeError("HiSparse MemCache mapping is unavailable or expiring")
+
+    def place(self, raw):
+        """Build an uncommitted grant. An address below a live origin cannot rebase old tables."""
+        page = self.page_bytes
+        # The R2 null block stays mapped until close. Use it as actual page
+        # zero, including for Prefill staging and redirected warm-up writes.
+        base = self.base or raw[0][3]
+        blocks = {}
+        for i, (key, generation, gva, dva) in raw.items():
+            padding = (base - dva) % page
+            physical = (dva + padding - base) // page
+            if not 0 <= physical < self.max_pages or (physical == 0) != (i == 0):
+                raise ValueError("MemCache DVA falls outside the fixed HiSparse page window")
+            blocks[i] = _Block(key, generation, gva, dva, physical, padding)
+        for space, active in self._ranges.items():
+            staged = {}
+            for block in blocks.values():
+                addr = getattr(block, space)
+                bucket = addr // self.object_bytes
+                for j in (bucket - 1, bucket, bucket + 1):
+                    other = active.get(j) or staged.get(j)
+                    if other is not None and abs(getattr(other, space) - addr) < self.object_bytes:
+                        raise ValueError(f"Overlapping MemCache objects in {space}")
+                staged[bucket] = block
+        return base, blocks
+
+    def install(self, base, blocks):
+        self.base = base
+        self.blocks.update(blocks)
+        for space, index in self._ranges.items():
+            for block in blocks.values():
+                index[getattr(block, space) // self.object_bytes] = block
+        # HOST_ROWS is constexpr in Gather. Bound recompilations as the window grows.
+        needed = (max(b.page for b in blocks.values()) + 1) * self.block_size
+        self.host_rows = max(self.host_rows, min(1 << (needed - 1).bit_length(), 2**31 - 1))
+
+    def remove(self, logical):
+        block = self.blocks.pop(logical)
+        for space, index in self._ranges.items():
+            del index[getattr(block, space) // self.object_bytes]
+
+    def copy(self, src, dst, sizes, *, to_host):
+        self.check_live()
+        if not to_host:
+            # Private objects are not published to the Store's read tracker.
+            # Check ownership and page boundaries before requesting a direct read.
+            active = self._ranges["gva"]
+            for addr, size in zip(src.numpy().view(np.uint64).tolist(), sizes.tolist(), strict=True):
+                bucket = addr // self.object_bytes
+                for j in (bucket, bucket - 1):
+                    block = active.get(j)
+                    if block is None:
+                        continue
+                    offset = addr - block.gva - block.padding
+                    layer, start = divmod(offset, self.page_bytes)
+                    if 0 <= layer < len(self.layers) and 0 < size <= self.page_bytes - start:
+                        break
+                else:
+                    raise ValueError("MemCache read outside a live Host page")
+        self.transfer.copy(src, dst, sizes, to_host=to_host)
+
+    def _block(self, logical):
+        block = self.blocks.get(int(logical))
+        if block is None:
+            raise RuntimeError(f"Unreserved HiSparse Host block {logical}")
+        return block
+
+    def page_ids(self, logical_ids):
+        self.check_live()
+        return [self._block(i).page if i else 0 for i in logical_ids]
 
     def validate_write(self, block_ids):
         self.check_live()
-        if any(int(i) not in self.generations for i in np.unique(block_ids)):
-            raise RuntimeError("Unreserved HiSparse Host block")
+        for i in np.unique(block_ids):
+            self._block(i)
 
     def resolve_rows(self, layer_name, rows, counts):
+        self.check_live()
         if (
             rows.dtype.kind not in "iu"
             or np.any(rows < 0)
@@ -97,37 +174,36 @@ class MemCacheBinding(HostKVBinding):
             or np.any(counts > self.block_size - rows % self.block_size)
         ):
             raise ValueError("Invalid HiSparse Host run")
-        self.validate_write(rows // self.block_size)
-        layer = self.layers[layer_name]
-        return np.uint64(layer.gva) + rows.astype(np.uint64) * layer.row_bytes
+        logical, local = np.divmod(rows, self.block_size)
+        offset = self.layers[layer_name].offset
+        unique, inverse = np.unique(logical, return_inverse=True)
+        blocks = [self._block(i) for i in unique]
+        bases = np.asarray([b.gva + b.padding + offset for b in blocks], dtype=np.uint64)
+        return bases[inverse].reshape(rows.shape) + local.astype(np.uint64) * self.row_bytes
 
     def layer(self, name, runtime):
         self.check_live()
-        layer = self.layers[name]
         if (
-            runtime.row_width * runtime.kv_dtype.itemsize != layer.row_bytes
+            runtime.row_width * runtime.kv_dtype.itemsize != self.row_bytes
             or runtime.hot.block_size != self.block_size
             or runtime.rows_per_unit != 1
         ):
             raise ValueError("MemCache requires matching single-token MLA rows and block sizes")
-        return layer
+        return self.layers[name]
 
     def copy_blocks(self, copies, previous_write):
         previous_write.synchronize()
         self.check_live()
-        # A logical block spans all layer objects. Preserve sequential CoW
-        # semantics and bound HBM scratch to one layer's page.
-        scratch = torch.empty(
-            max(self.widths.values()) * self.block_size, dtype=torch.uint8, device=self.transfer.device
-        )
+        # Keep sequential CoW semantics with one layer's page of HBM scratch.
+        scratch = torch.empty(self.page_bytes, dtype=torch.uint8, device=self.transfer.device)
         local = torch.tensor([scratch.data_ptr()], dtype=torch.int64, device="cpu")
+        size = torch.tensor([self.page_bytes], dtype=torch.int64, device="cpu")
         for copy in copies:
             rows = np.array([copy.src_block_id, copy.dst_block_id], dtype=np.int64) * self.block_size
-            for name, width in self.widths.items():
+            for name in self.layers:
                 ptrs = torch.from_numpy(self.row_addresses(name, rows, self.block_size, self.block_size))
-                size = torch.tensor([self.block_size * width], dtype=torch.int64, device="cpu")
-                self.transfer.copy(ptrs[:1], local, size, to_host=False)
-                self.transfer.copy(local, ptrs[1:], size, to_host=True)
+                self.copy(ptrs[:1], local, size, to_host=False)
+                self.copy(local, ptrs[1:], size, to_host=True)
 
 
 class MemCacheWorker:
@@ -138,80 +214,90 @@ class MemCacheWorker:
         self.drain = drain
         self.mapper = mapper
         self.store = binding.transfer.store
-        self.keys: list[str] = []
+        self.prefix = uuid4().hex
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="HiSparsePool")
+        self.pending: Future | None = None
         self.closed = False
         self.claimed = False
 
     def bind(self, size):
         if self.closed or size != self.size:
             raise ValueError("MemCache logical Host size changed or provider closed")
-        binding = self.binding
-        if binding.layers:
-            binding.check_live()
-            return binding
-        prefix = uuid4().hex
-        keys = [f"hisparse-{prefix}-{i}" for i in range(len(binding.widths))]
-        sizes = [binding.num_blocks * binding.block_size * w for w in binding.widths.values()]
-        if sum(sizes) > size:
-            raise ValueError("MemCache layer allocation exceeds logical budget")
-        binding.deadline = monotonic() + _WRITE_TTL_MS / 1000 - _DRAIN_MARGIN_S
-        gvas = self.store.batch_alloc(keys, sizes, media=1, leaseTtlMs=_WRITE_TTL_MS)
-        self.keys = [key for key, addr in zip(keys, gvas) if 0 < addr < 2**64 - 1]
-        try:
-            if len(gvas) != len(keys) or len(self.keys) != len(keys):
-                raise MemoryError("Cannot reserve all HiSparse MemCache layers")
-            layers = {
-                name: MemCacheLayer(binding, int(gva), width, self.mapper)
-                for (name, width), gva in zip(binding.widths.items(), gvas, strict=True)
-            }
-            for field in ("gva", "_device_ptr", "host_address"):
-                ranges = sorted(
-                    (start, start + layer.nbytes)
-                    for layer in layers.values()
-                    if (start := getattr(layer, field)) is not None
-                )
-                if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
-                    raise ValueError(f"Overlapping MemCache layers in {field}")
-            if monotonic() >= binding.deadline:
-                raise TimeoutError("MemCache layer mapping timed out")
-            binding.layers = layers
-        except BaseException:
-            self._discard()
-            raise
-        return binding
+        if not self.binding.deadline:
+            start = monotonic()
+            grant = self.allocate((0,), 0)
+            if grant is None:
+                raise MemoryError("MemCache could not reserve the R2 null block")
+            self.binding.install(*grant)
+            self.binding.deadline = start + _WRITE_TTL_MS / 1000 - _DRAIN_MARGIN_S
+        self.binding.check_live()
+        return self.binding
 
-    def _discard(self):
-        if self.keys:
-            # Abort private writes. Publishing partially populated layers would
-            # make stale KV visible to another client.
-            status = self.store.batch_write_finish(self.keys, [-1] * len(self.keys))
-            if list(status) != [0] * len(self.keys):
+    def allocate(self, ids, generation):
+        keys = [f"hisparse-{self.prefix}-{generation}-{i}" for i in ids]
+        size = self.binding.object_bytes
+        gvas = self.store.batch_alloc(keys, [size] * len(ids), media=1, leaseTtlMs=_WRITE_TTL_MS)
+        granted = [k for k, g in zip(keys, gvas) if 0 < g < 2**64 - 1]
+        if len(gvas) != len(ids) or len(granted) != len(ids):
+            self.discard(granted)
+            return None
+        try:
+            raw = {
+                i: (key, generation, int(gva), self.mapper(int(gva), size))
+                for i, key, gva in zip(ids, keys, gvas, strict=True)
+            }
+            return self.binding.place(raw)
+        except BaseException:
+            self.discard(granted)
+            raise
+
+    def discard(self, keys):
+        if keys:
+            # Abort private writes. Never publish partially populated objects.
+            status = self.store.batch_write_finish(keys, [-1] * len(keys))
+            if list(status) != [0] * len(keys):
+                self.binding.transfer.failed = True
                 raise RuntimeError("MemCache failed to retire private Host objects")
-            self.keys.clear()
+
+    def discard_late(self, future):
+        result = future.result()
+        if result:
+            self.discard([b.key for b in result[1].values()])
+
+    def flush(self, deadline):
+        if self.pending is not None:
+            try:
+                self.pending.result(timeout=max(0, deadline - monotonic()))
+            except FutureTimeout as exc:
+                raise TimeoutError("MemCache retirement not acknowledged") from exc
+            self.pending = None
 
     def close(self):
         if self.closed:
             return
         self.binding.deadline = 0
+        self.executor.shutdown(wait=True)
         self.drain()
         self.closed = True
         if _SESSIONS.get(self.session) is self:
             del _SESSIONS[self.session]
-        self.binding.layers.clear()
-        self.binding.generations.clear()
         try:
-            self._discard()
+            if self.pending is not None:
+                self.pending.result()
         finally:
-            self.store.close()
+            try:
+                self.discard([b.key for b in self.binding.blocks.values()])
+            finally:
+                self.binding.blocks.clear()
+                self.binding._ranges.clear()
+                self.store.close()
 
 
 class MemCacheScheduler:
-    """R2 owns admission and orders releases after all accesses complete."""
-
     call_timeout_s = 0.1
 
     def __init__(self, worker):
-        if worker.claimed or worker.closed:
+        if worker.claimed or 0 not in worker.binding.blocks or worker.closed:
             raise RuntimeError("A bound, unclaimed UniProc MemCache worker is required")
         worker.binding.check_live()
         self.worker = worker
@@ -221,38 +307,68 @@ class MemCacheScheduler:
         self.last_ids = ()
 
     def reserve_blocks(self, block_ids, generation, deadline):
-        if self.closed or self.worker.closed:
+        worker = self.worker
+        binding = worker.binding
+        if self.closed or worker.closed or binding.transfer.failed:
             raise RuntimeError("MemCache provider is unavailable")
-        binding = self.worker.binding
-        binding.check_live()
         if (
             not block_ids
             or len(set(block_ids)) != len(block_ids)
             or generation <= self.last_generation
-            or any(not 0 < i < binding.num_blocks or i in binding.generations for i in block_ids)
+            or any(not 0 < i < binding.num_blocks or i in binding.blocks for i in block_ids)
         ):
             raise ValueError("Invalid or stale HiSparse reservation")
         self.last_generation, self.last_ids = generation, block_ids
         if monotonic() >= deadline:
             return HostPoolReservation.RETRY
-        binding.generations.update(dict.fromkeys(block_ids, generation))
+        try:
+            worker.flush(deadline)
+        except TimeoutError:
+            return HostPoolReservation.RETRY
+        binding.check_live()
+        if monotonic() >= deadline:
+            return HostPoolReservation.RETRY
+        future = worker.executor.submit(worker.allocate, block_ids, generation)
+        try:
+            grant = future.result(timeout=max(0, deadline - monotonic()))
+        except FutureTimeout:
+            worker.pending = worker.executor.submit(worker.discard_late, future)
+            return HostPoolReservation.RETRY
+        if monotonic() >= min(deadline, binding.deadline):
+            worker.pending = worker.executor.submit(worker.discard_late, future)
+            return HostPoolReservation.RETRY
+        if grant is None:
+            return HostPoolReservation.NO_CAPACITY
+        binding.install(*grant)
         return HostPoolReservation.MAPPED
 
     def abort_reservation(self, generation, *, may_be_live, deadline):
         if generation != self.last_generation:
             return
         if may_be_live:
+            # R2 poisons this session. Retain every page until the worker drains.
             self.closed = True
             return
-        self.release_blocks(((i, generation) for i in self.last_ids), deadline=deadline)
+        self._retire(tuple((i, generation) for i in self.last_ids), deadline=deadline, abort=True)
 
     def release_blocks(self, block_bindings, *, deadline):
+        self._retire(block_bindings, deadline=deadline, abort=False)
+
+    def _retire(self, block_bindings, *, deadline, abort):
         if self.closed or self.worker.closed:
             raise RuntimeError("Cannot release through a closed MemCache session")
-        slots = self.worker.binding.generations
-        for block, generation in block_bindings:
-            if block and slots.get(block) == generation:
-                del slots[block]
+        worker = self.worker
+        pages = worker.binding.blocks
+        matching = {i: pages[i] for i, gen in block_bindings if i and i in pages and pages[i].generation == gen}
+        if not matching and abort:
+            return
+        worker.flush(deadline)
+        if matching:
+            for i in matching:
+                worker.binding.remove(i)
+            worker.pending = worker.executor.submit(worker.discard, [b.key for b in matching.values()])
+            if not abort:
+                worker.flush(deadline)
 
     def close(self):
         self.closed = True
