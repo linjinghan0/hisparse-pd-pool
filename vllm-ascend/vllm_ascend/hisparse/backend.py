@@ -223,7 +223,29 @@ class AscendHiSparseBackend(HiSparseBackend):
         registration.close()
         del tensor._hisparse_registration
 
+    def create_host_pool_provider(self, name, vllm_config, kv_cache_config, *, is_worker):
+        if name != "ascend_memcache":
+            return super().create_host_pool_provider(name, vllm_config, kv_cache_config, is_worker=is_worker)
+        # The R2 provider ABI is optional on releases using the tensor path.
+        from vllm_ascend.hisparse.memcache_pool import create_memcache_provider
+
+        return create_memcache_provider(vllm_config, kv_cache_config, is_worker=is_worker)
+
+    def bind_host_addresses(self, runtime, layer_name, binding, kv_caches):
+        return self._create_cache_ops(runtime, binding.layer(layer_name, runtime))
+
+    def transfer_host_rows(self, binding, src, dst, sizes, *, to_host):
+        binding.transfer.copy(src, dst, sizes, to_host=to_host)
+
+    def copy_host_blocks(self, provider, host_caches, num_blocks, copies, previous_write):
+        if provider.binding is not host_caches or host_caches.num_blocks != num_blocks:
+            raise ValueError("HiSparse CoW belongs to a different Host pool")
+        host_caches.copy_blocks(copies, previous_write)
+
     def create_cache_ops(self, runtime: HiSparseRuntime) -> Any:
+        return self._create_cache_ops(runtime, None)
+
+    def _create_cache_ops(self, runtime, address_layer):
         from vllm_ascend.hisparse.cache_ops import HiSparseNPUOps
 
         group = runtime.index_group
@@ -235,7 +257,7 @@ class AscendHiSparseBackend(HiSparseBackend):
             if not isinstance(leader_ops, HiSparseNPUOps):
                 raise RuntimeError("Bind the HiSparse leader before follower caches.")
             workspace = leader_ops.workspace
-        mapping = runtime.registered_host_pool._hisparse_registration
+        mapping = runtime.registered_host_pool._hisparse_registration if address_layer is None else None
         attention_capacity = 0
         attention_block_stride = None
         attention_lengths = None
@@ -281,8 +303,9 @@ class AscendHiSparseBackend(HiSparseBackend):
             attention_capacity=attention_capacity,
             attention_block_stride=attention_block_stride,
             attention_lengths=attention_lengths,
+            address_layer=address_layer,
         )
-        if is_c8:
+        if is_c8 and address_layer is None:
             _bind_overlap_host_cache(runtime, ops)
         if prepared is not None:
             del runtime._ascend_profiled_cache_ops

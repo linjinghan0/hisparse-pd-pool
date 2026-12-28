@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse NPU cache operations and fixed resolver workspaces.
 
-Decode planning and payload copies stay on the NPU, including during ACL graph
-replay. Workspaces are owned by the bound cache operations.
+The tensor path keeps decode planning and payload copies on the NPU during
+ACL graph replay. The experimental address path packs descriptors eagerly.
 """
 
 from __future__ import annotations
@@ -129,14 +129,16 @@ class HiSparseNPUOps:
 
     def __init__(
         self,
-        host_mapping: MappedHostTensor,
+        host_mapping: MappedHostTensor | None,
         workspace: ResolverWorkspace | None = None,
         *,
+        address_layer=None,
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.host_mapping = host_mapping
+        self.address_layer = address_layer
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
@@ -144,6 +146,20 @@ class HiSparseNPUOps:
         self.overlap_host_cache: torch.Tensor | None = None
         self.urma_group = None
         self.urma_prefetch_workspace = None
+
+    def _layout(self, host_cache, hot_cache):
+        layer = self.address_layer
+        if layer is None:
+            return _cache_layout(host_cache, hot_cache)
+        _check_packed_cache(hot_cache)
+        if host_cache is not None or hot_cache.size(2) * hot_cache.element_size() != layer.row_bytes:
+            raise ValueError("Incompatible address-mode HiSparse row layout")
+        return (
+            layer.row_bytes,
+            hot_cache.size(1),
+            hot_cache.size(0) * hot_cache.size(1),
+            hot_cache.stride(0) * hot_cache.element_size(),
+        )
 
     def hisparse_resolve_residency(
         self,
@@ -185,7 +201,8 @@ class HiSparseNPUOps:
         workspace = self.workspace
         if workspace is None:
             raise RuntimeError("HiSparse resolver workspace must be prepared before forward")
-        _cache_layout(host_cache, hot_cache)
+        self._layout(host_cache, hot_cache)
+        host_rows = host_cache.size(0) if self.address_layer is None else self.address_layer.rows
         device = hot_cache.device
         _check_tensor(global_indices, "global_indices", device, (torch.int32,), ndim=2, contiguous=False)
         if global_indices.stride(1) != 1:
@@ -213,7 +230,7 @@ class HiSparseNPUOps:
             raise ValueError("HiSparse top-k must be positive")
         if workspace.first_refs.device != device:
             raise ValueError("HiSparse resolver workspace must be on the cache device")
-        if host_cache.size(0) >= 2**31:
+        if host_rows >= 2**31:
             raise ValueError("HiSparse host row IDs must fit int32")
         for name, tensor in (
             ("hot_indices", hot_indices),
@@ -301,7 +318,7 @@ class HiSparseNPUOps:
             arguments["swap_counts"],
             None,
             arguments["stats"],
-            arguments["host_cache"].shape[0],
+            arguments["host_rows"],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
             arguments["resident_block_size"],
@@ -346,9 +363,9 @@ class HiSparseNPUOps:
     def _gather(
         self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
     ) -> None:
-        row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
+        row_bytes, block_size, hot_rows, hot_stride = self._layout(host_cache, hot_cache)
         device = hot_cache.device
-        if self.host_mapping.device != device:
+        if self.address_layer is None and self.host_mapping.device != device:
             raise ValueError("HiSparse host registration must belong to the cache device")
         _check_tensor(source, "source", device, (torch.int32,), ndim=2)
         _check_tensor(destination, "destination", device, (torch.int32,), shape=source.shape)
@@ -366,6 +383,9 @@ class HiSparseNPUOps:
             if attention_block < block_size:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
+            return
+        if self.address_layer is not None:
+            self.address_layer.gather(hot_cache, source, destination, counts, mask, state, attention, attention_block)
             return
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
