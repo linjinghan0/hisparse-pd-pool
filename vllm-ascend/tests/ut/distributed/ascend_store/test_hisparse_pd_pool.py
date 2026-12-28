@@ -12,8 +12,8 @@ from vllm.v1.kv_cache_interface import MLAAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import IndexerDestination, _Import
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import decode_handoff, describe, layout_id
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import HiSparseConnector, IndexerDestination, _Import
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, describe, layout_id
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import HiSparseProducerIO, _main_layout
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL
 
@@ -144,3 +144,37 @@ class TestHiSparseProducer(unittest.TestCase):
             torch.testing.assert_close(dst[4:6], src[2:4])
             torch.testing.assert_close(dst[2, :7], src[4, :7])
             self.assertTrue(torch.all(dst[2, 7:] == -1))
+
+    def test_noncompact_tail_and_private_replay(self):
+        # A 71-token tail crosses the kernel-page boundary. D imports only 70
+        # rows because the last prompt token is recomputed locally.
+        plan = self.layout.partial_objects(0, 1, "digest", 71)
+        src_key = plan[0].key
+        page = self.main.page_bytes
+        src, dst = self.store.batch_alloc([src_key, "dst"], [3 * page] * 2, 100)
+        self.io.pool_gva = src - 1
+        session = self.io.begin(plan, writing=True)
+        for name in self.main.layers:
+            self.send(session, name)
+        self.io.finish(session)
+        source = self.store.objects[src_key].raw
+        for layer in (0, 1):
+            start = page - 1 + layer * page
+            self.assertEqual(source[start + 70 * 656], 70 + layer)
+            self.assertEqual(source[start + 71 * 656], 0)
+        private = SimpleNamespace(borrowed=False, gva=dst, padding=13)
+        binding = SimpleNamespace(
+            layout=self.main, pool_gva=src - 1, transfer=SimpleNamespace(device="cpu"), _block=lambda i: private
+        )
+        reads = Mock()
+        reads.addresses.return_value = [src]
+        worker = SimpleNamespace(binding=binding, store=self.store, reads=reads)
+        job = _Import("req", Handoff("handoff", 71, (src_key,), (), 128), (3,), ((0, 70),), (), frozenset())
+        HiSparseConnector._import_writable(worker, job)
+        target = self.store.objects["dst"].raw
+        for i in (0, 1):
+            start = 13 + i * page
+            self.assertEqual(target[start + 69 * 656], 69 + i)
+            self.assertEqual(target[start + 70 * 656], 0)
+        reads.release.assert_called_once_with([src_key])
+        self.assertEqual(source, self.store.objects[src_key].raw)

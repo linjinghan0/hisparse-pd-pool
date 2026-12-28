@@ -60,9 +60,29 @@ class HiSparseProducerIO(MemcacheStoreLayoutIO):
     def _prepare(self, plan):
         if not plan.segments or plan.segments[0].owner not in self.owners:
             return plan
-        # Only full-block plans use registered affine templates.
+        # PD-only partial plans describe just the valid rows in compact order.
+        # Keep each layer at its full-page offset, even across kernel boundaries.
         if plan.range_index is None:
-            return plan
+            width, extra = divmod(plan.size, len(self.owners))
+            page = self.layout.page_bytes
+            if extra or not 0 < width < page or width % self.layout.row_bytes:
+                raise ValueError("Invalid packed Main KV tail")
+            ranges = []
+            cursor = 0
+            for part in plan.segments:
+                layer, offset = divmod(cursor, width)
+                if (
+                    part.offset != cursor
+                    or part.size <= 0
+                    or offset + part.size > width
+                    or self.layout.layers[layer] != part.owner
+                ):
+                    raise ValueError("Inconsistent Main KV tail range")
+                ranges.append(replace(part, offset=layer * page + offset))
+                cursor += part.size
+            if cursor != plan.size:
+                raise ValueError("Incomplete Main KV tail")
+            return replace(plan, size=self.layout.object_bytes, segments=tuple(ranges))
         if plan.size != self.layout.page_bytes * len(self.owners):
             raise ValueError("Main KV byte count disagrees with the registered layout")
         return replace(plan, size=self.layout.object_bytes)
@@ -80,7 +100,7 @@ class HiSparseProducerIO(MemcacheStoreLayoutIO):
             # Shift only the per-session DMA bases, once, including prefix reads.
             session.gvas = tuple(
                 self.layout.payload_gva(gva, self.pool_gva)
-                if plan.segments and plan.segments[0].owner in self.owners and plan.range_index is not None
+                if plan.segments and plan.segments[0].owner in self.owners
                 else gva
                 for plan, gva in zip(session.plans, session.gvas, strict=True)
             )

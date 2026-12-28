@@ -208,9 +208,46 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             self.results.finished_recving.add(job.request_id)
         super().start_load_kv(forward_context, **kwargs)
 
-    def _import_writable(self, worker, job):
-        if job.writable:
-            raise RuntimeError("A writable Host range requires an explicit copy")
+    @staticmethod
+    def _import_writable(worker, job):
+        """Copy only writable replay/tail rows. Leave immutable pages in the pool."""
+        binding = worker.binding
+        layout = binding.layout
+        runs = []
+        for start, end in job.writable:
+            if not 0 <= start < end <= job.handoff.tokens - 1:
+                raise ValueError("Invalid writable Main KV interval")
+            while start < end:
+                page, row = divmod(start, layout.block_size)
+                count = min(end - start, layout.block_size - row)
+                target = binding._block(job.host_ids[page])
+                if target.borrowed or not job.host_ids[page]:
+                    raise ValueError("PD writable range targets a protected page")
+                runs.append((job.handoff.main[page], target, row * layout.row_bytes, count * layout.row_bytes))
+                start += count
+        if not runs:
+            return
+        keys = [run[0] for run in runs]
+        worker.reads.acquire(keys)
+        try:
+            bases = worker.reads.addresses(keys, [layout.object_bytes] * len(keys))
+            # MemCache G2L and L2G use a bounded HBM staging buffer. No full
+            # prompt mirror is allocated. Both native calls are synchronous.
+            scratch = torch.empty(
+                (len(layout.layers), max(r[-1] for r in runs)), dtype=torch.uint8, device=binding.transfer.device
+            )
+            staging = [t.data_ptr() for t in scratch]
+            offsets = range(0, layout.page_bytes * len(layout.layers), layout.page_bytes)
+            for base, (_, target, row, size) in zip(bases, runs, strict=True):
+                src = layout.payload_gva(base, binding.pool_gva) + row
+                dst = target.gva + target.padding + row
+                sizes = [size] * len(staging)
+                if worker.store.batch_copy([src + i for i in offsets], staging, sizes, 1) != 0:
+                    raise RuntimeError("Published Main KV read failed")
+                if worker.store.batch_copy([dst + i for i in offsets], staging, sizes, 0) != 0:
+                    raise RuntimeError("Private Main KV write failed")
+        finally:
+            worker.reads.release(keys)
 
     def get_transfer_results(self, finished_req_ids):
         results, self.results = self.results, KVConnectorTransferResults()
