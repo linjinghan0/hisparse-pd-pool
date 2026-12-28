@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
+"""Opt-in #21000 producer for A3 HiSparse, loaded via kv_connector_module_path."""
+
+from __future__ import annotations
+
+from copy import copy
+from dataclasses import replace
+
+from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+from vllm_ascend.core.kv_cache_interface import AscendMLAAttentionSpec, AscendSFAIndexerCacheSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
+    MemCacheAllocationError,
+    MemcacheStoreLayoutIO,
+)
+from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
+from vllm_ascend.hisparse.memcache_layout import MainKVLayout
+from vllm_ascend.hisparse.memcache_transfer import parse_dram_pool_gva
+
+
+def _main_layout(groups) -> MainKVLayout:
+    main = []
+    for group in groups:
+        specs = group.kv_cache_specs
+        if all(isinstance(s, AscendSFAIndexerCacheSpec) for s in specs.values()):
+            continue
+        if not all(type(s) in (MLAAttentionSpec, AscendMLAAttentionSpec) for s in specs.values()):
+            raise ValueError("HiSparse PD requires separate Main KV and Indexer groups")
+        main.append(group)
+    if len(main) != 1:
+        raise ValueError("HiSparse PD requires one Main KV group")
+    group = main[0]
+    block = group.block_size
+    widths = set()
+    for spec in group.kv_cache_specs.values():
+        width, remainder = divmod(spec.unpadded_page_size_bytes, block)
+        if remainder or spec.tokens_per_state != 1 or spec.block_size != block:
+            raise ValueError("HiSparse PD requires one dense row per token")
+        widths.add(width)
+    if len(widths) != 1:
+        raise ValueError("HiSparse PD requires uniform Main KV rows")
+    return MainKVLayout(block, widths.pop(), tuple(group.kv_cache_specs))
+
+
+class HiSparseProducerIO(MemcacheStoreLayoutIO):
+    """Preserve #21000's descriptors, send queue, range accounting and publication."""
+
+    def __init__(self, original, layout: MainKVLayout, pool_gva: int):
+        super().__init__(original.backend, original.lease_ttl_ms, original.max_segments)
+        self.layout = layout
+        self.pool_gva = pool_gva
+        self.owners = frozenset(layout.layers)
+
+    def _prepare(self, plan):
+        if not plan.segments or plan.segments[0].owner not in self.owners:
+            return plan
+        # Only full-block plans use registered affine templates.
+        if plan.range_index is None:
+            return plan
+        if plan.size != self.layout.page_bytes * len(self.owners):
+            raise ValueError("Main KV byte count disagrees with the registered layout")
+        return replace(plan, size=self.layout.object_bytes)
+
+    def begin(self, plans, *, writing):
+        prepared = tuple(self._prepare(plan) for plan in plans)
+        try:
+            session = super().begin(prepared, writing=writing)
+        except MemCacheAllocationError as exc:
+            # The ordinary PD path may skip allocation failures. Required
+            # Main KV must never be reported as a successful handoff.
+            raise RuntimeError("HiSparse PD allocation failed") from exc
+        try:
+            # batch_alloc and warm-hit filtering can change the object list.
+            # Shift only the per-session DMA bases, once, including prefix reads.
+            session.gvas = tuple(
+                self.layout.payload_gva(gva, self.pool_gva)
+                if plan.segments and plan.segments[0].owner in self.owners and plan.range_index is not None
+                else gva
+                for plan, gva in zip(session.plans, session.gvas, strict=True)
+            )
+        except Exception:
+            self.abort(session)
+            raise
+        return session
+
+
+class HiSparsePoolProducerConnector(LayerwisePoolConnector):
+    """Use a separate Store namespace without changing ordinary PD or 1A."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        transfer = vllm_config.kv_transfer_config
+        extra = transfer.kv_connector_extra_config
+        parallel = vllm_config.parallel_config
+        if (
+            transfer.kv_role != "kv_producer"
+            or parallel.world_size != 1
+            or parallel.distributed_executor_backend != "uni"
+            or extra.get("store_tp_size", 1) != 1
+            or extra.get("use_layerwise") is not True
+            or not vllm_config.model_config.enforce_eager
+            or vllm_config.speculative_config is not None
+        ):
+            raise ValueError("HiSparse PD producer requires one eager UniProc rank, layerwise saves and no speculation")
+        self.main = _main_layout(kv_cache_config.kv_cache_groups)
+        self.pool_gva = parse_dram_pool_gva(extra.get("host_pool_provider", {}).get("dram_pool_gva"))
+        prefix = extra.get("cache_prefix")
+        if not isinstance(prefix, str) or not prefix:
+            raise ValueError("HiSparse PD requires a cache_prefix identifying the model and weights")
+        # Include the format in both lookup keys and the handoff schema before
+        # the worker registers its groups. Leave the engine's config untouched.
+        config = copy(vllm_config)
+        config.kv_transfer_config = copy(transfer)
+        config.kv_transfer_config.kv_connector_extra_config = dict(extra, cache_prefix="hisparse-pd-v1/" + prefix)
+        super().__init__(config, role, kv_cache_config)
+
+    def register_kv_caches(self, caches):
+        worker = self._get_worker()
+        for name in self.main.layers:
+            parts = worker.pool._as_cache_tuple(caches[name])
+            if (
+                len(parts) != 1
+                or parts[0].ndim != 4
+                or parts[0].shape[-1] * parts[0].element_size() != self.main.row_bytes
+            ):
+                raise ValueError("HiSparse PD requires one packed Main KV tensor per layer")
+        transfer = worker.transfer
+        if transfer.layouts:
+            raise RuntimeError("HiSparse PD caches are already registered")
+        transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
+        super().register_kv_caches(caches)
