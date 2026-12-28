@@ -2,15 +2,19 @@ pr: 1
 entries:
   - category: feature
     text: >-
-      HiSparse users testing the vLLM R2 provider API on a single Ascend A3
-      worker can select `ascend_memcache` in eager mode to use the existing
-      Gather kernel with MemCache DRAM. Set `host_pool_provider.dram_pool_gva`
-      to the active BM DRAM pool start. The worker allocates one object per
-      logical block on demand and translates only the Host block table.
-      The default Host tensor path is unchanged.
-      For a one-rank P/D pair, opt in with the module paths
+      HiSparse users testing the vLLM R2 provider API on Ascend A3 in eager
+      mode can select `ascend_memcache` to map Main KV through the existing
+      Resolve and Gather kernels. The worker queries the joined Host window
+      with `get_dram_pool_gva()`. Older SDKs require an explicit
+      `host_pool_provider.dram_pool_gva`. The default Host tensor path is
+      unchanged. For P/D, select the connector modules
       `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer` and
-      `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer`.
-      Use matching pool origins and cache prefixes. P writes packed Main KV
-      by layer. D borrows protected full pages, restores the writable tail
-      privately and loads Indexer components in a single batch.
+      `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer`
+      with the same `cache_prefix`. The producer writes by layer. Decode
+      borrows full Main pages, restores writable tails privately and loads
+      Indexer components in one batch per rank. The experimental provider
+      supports independent DP engines and replicated MLA within one local
+      TP group per engine. Multi-worker mode requires the R2 provider patch.
+      Set `save_decode_cache` to false to disable full decode chunk
+      publication. Set `enable_lookup` to true on D for ordinary prefix
+      lookup. Use sessions shorter than 59 minutes until renewal is available.

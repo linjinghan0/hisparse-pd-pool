@@ -31,7 +31,13 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import (
     _Import,
     _Metadata,
 )
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import Handoff, decode_handoff, describe, layout_id
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import (
+    Handoff,
+    decode_handoff,
+    describe,
+    layout_id,
+    prefix_hit,
+)
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import (
     HiSparsePoolProducerConnector,
     HiSparseProducerIO,
@@ -264,10 +270,41 @@ class TestHiSparseProducer(unittest.TestCase):
         self.io.finish(load)
         for (rows,) in self.caches.values():
             torch.testing.assert_close(rows[4:6], rows[2:4], atol=0, rtol=0)
-        ptrs, sizes = indexer.descriptors(2, 0, 128)
-        self.assertEqual(store.get([plans[1].key], [ptrs], [sizes]), [0])
+        # A second D with no request state rediscovers the same keys.
+        # Validate the Indexer import separately from the Main page view.
+        source = prefix_hit(fmt, "model", request.block_hashes, 128, 128, 0, store.batch_is_readable)
+        self.assertEqual(source.keys, tuple(p.key for p in plans))
+        receive = _Import("next", source, (4,), (), (2,), frozenset({2}))
+        sdk.batch_get_into_layers = Mock(side_effect=lambda keys, ptrs, sizes, flag: store.get(keys, ptrs, sizes))
+        indexer.load(sdk, receive)
+        sdk.batch_get_into_layers.assert_called_once()
+        self.assertEqual(sdk.batch_get_into_layers.call_args.args[0], [plans[1].key])
         for part in parts:
             torch.testing.assert_close(part[4:6], part[2:4])
+
+    def test_partial_publication_never_counts_as_a_cross_request_hit(self):
+        fmt = Format(Family(0, self.layout.family, 128), Family(1, "index", 64))
+        hashes = [b"one", b"two"]
+        keys = [fmt.main.key("model", hashes, 64, 128)]
+        keys.extend(fmt.indexer.key("model", hashes, 64, end) for end in (64, 128))
+        for missing in keys:
+            visible = set(keys) - {missing}
+            self.assertIsNone(
+                prefix_hit(fmt, "model", hashes, 64, 128, 0, lambda lookup, hits=visible: [k in hits for k in lookup])
+            )
+
+    def test_tp_follower_never_unpins_or_publishes(self):
+        connector = object.__new__(HiSparseConnector)
+        connector.leader = False
+        connector.connector_worker = Mock()
+        connector.handoff_releases = Mock()
+        connector._release_handoff(Handoff("wire", 129, ("main",), ("index",), 128))
+        connector.handoff_releases.release.assert_not_called()
+        connector._connector_metadata = _Metadata(None, (), (), {}, False, {}, (), (), (Mock(),))
+        with patch("vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer.publish") as writer:
+            connector.finish_forward()
+        writer.assert_not_called()
+        connector.connector_worker.finish_forward.assert_called_once()
 
     def test_noncompact_tail_and_private_replay(self):
         # A 71-token tail crosses the kernel-page boundary. D imports only 70
