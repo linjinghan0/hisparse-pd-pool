@@ -20,7 +20,7 @@ from vllm.v1.hisparse.host_pool_provider import HostKVBinding, HostPoolReservati
 
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 from vllm_ascend.hisparse.memcache_refs import PublishedPages, PublishedPageUnavailable, page_ref
-from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
+from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, resolve_dram_pool_gva
 
 # Private writes remain unpublished. Limit a smoke-test session to the earliest
 # possible hold deadline. TODO: renew holds before supporting long-lived engines.
@@ -503,10 +503,10 @@ def create_memcache_provider(config, caches, *, is_worker):
     # This provider exclusively owns the region. R2's _ProviderHostPool skips
     # the tensor-backed allocator, including its TP shared-memory registration.
     options = config.kv_transfer_config.kv_connector_extra_config["host_pool_provider"]
-    pool_gva = parse_dram_pool_gva(options.get("dram_pool_gva"))
     device = torch.device("npu", torch.npu.current_device())
     region = MemFabricSharedHostRegion([size])
     try:
+        pool_gva = resolve_dram_pool_gva(region.store, options.get("dram_pool_gva"))
         transfer = MemCacheTransfer(region.store, device)
         binding = MemCacheBinding(transfer, count, block, layers, dram_pool_gva=pool_gva, mapper=MemFabricMapper())
         worker = MemCacheWorker(session, binding, size, torch.npu.synchronize)

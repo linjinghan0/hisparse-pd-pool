@@ -21,7 +21,12 @@ except ModuleNotFoundError as exc:
 
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
 from vllm_ascend.hisparse.memcache_refs import page_ref
-from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer, MemFabricMapper, parse_dram_pool_gva
+from vllm_ascend.hisparse.memcache_transfer import (
+    MemCacheTransfer,
+    MemFabricMapper,
+    parse_dram_pool_gva,
+    resolve_dram_pool_gva,
+)
 
 
 class CpuStore:
@@ -119,6 +124,17 @@ class TestMemCachePool(unittest.TestCase):
         global_ptr = torch.from_numpy(address)
         src, dst = (local, global_ptr) if write else (global_ptr, local)
         self.pool.copy(src, dst, torch.tensor([tensor.nbytes]), to_host=write)
+
+    def test_joined_origin_is_authoritative(self):
+        origin = self.store.POOL_GVA
+        sdk = SimpleNamespace(get_dram_pool_gva=Mock(return_value=origin))
+        self.assertEqual(resolve_dram_pool_gva(sdk), origin)
+        self.assertEqual(resolve_dram_pool_gva(object(), hex(origin)), origin)
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            resolve_dram_pool_gva(sdk, origin + 4096)
+        sdk.get_dram_pool_gva.side_effect = RuntimeError("No BM")
+        with self.assertRaisesRegex(RuntimeError, "No BM"):
+            resolve_dram_pool_gva(sdk, origin)
 
     def test_dram_pool_origin_config(self):
         for valid in (self.store.POOL_GVA, str(self.store.POOL_GVA), hex(self.store.POOL_GVA)):

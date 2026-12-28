@@ -31,6 +31,17 @@ def parse_dram_pool_gva(value: int | str | None) -> int:
     return value
 
 
+def resolve_dram_pool_gva(store, configured=None) -> int:
+    """Only older wheels without a query method require the manual origin."""
+    query = getattr(store, "get_dram_pool_gva", None)
+    if query is None:
+        return parse_dram_pool_gva(configured)
+    origin = parse_dram_pool_gva(query())
+    if configured is not None and parse_dram_pool_gva(configured) != origin:
+        raise ValueError("Configured dram_pool_gva does not match the joined BM Host window")
+    return origin
+
+
 class MemFabricMapper:
     """Query the VA registry used by MemCache, without creating another BM pool."""
 

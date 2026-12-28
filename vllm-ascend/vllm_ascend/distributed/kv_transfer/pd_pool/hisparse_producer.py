@@ -19,7 +19,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
-from vllm_ascend.hisparse.memcache_transfer import parse_dram_pool_gva
+from vllm_ascend.hisparse.memcache_transfer import resolve_dram_pool_gva
 
 # UniProc scheduler and worker share only registration metadata, never addresses.
 _PRODUCER_FORMATS: dict[str, dict] = {}
@@ -129,18 +129,26 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         ):
             raise ValueError("HiSparse PD producer requires one eager UniProc rank, layerwise saves and no speculation")
         self.main = _main_layout(kv_cache_config.kv_cache_groups)
-        self.pool_gva = parse_dram_pool_gva(extra.get("host_pool_provider", {}).get("dram_pool_gva"))
         prefix = extra.get("cache_prefix")
         self.prefix = prefix
         self.instance = vllm_config.instance_id
-        # Include the format in both lookup keys and the handoff schema before
-        # the worker registers its groups. Leave the engine's config untouched.
+        # BM is joined inside KVPoolWorker. Only the worker constructs the
+        # Store families, and registration happens after this constructor.
         config = copy(vllm_config)
         config.kv_transfer_config = copy(transfer)
-        config.kv_transfer_config.kv_connector_extra_config = dict(
-            extra, cache_prefix=format_prefix(prefix, self.pool_gva)
-        )
+        config.kv_transfer_config.kv_connector_extra_config = dict(extra)
         super().__init__(config, role, kv_cache_config)
+        if self.worker is not None:
+            try:
+                self.pool_gva = resolve_dram_pool_gva(
+                    self.worker.transfer.io.backend.store, extra.get("host_pool_provider", {}).get("dram_pool_gva")
+                )
+                config.kv_transfer_config.kv_connector_extra_config["cache_prefix"] = format_prefix(
+                    prefix, self.pool_gva
+                )
+            except BaseException:
+                self.shutdown()
+                raise
 
     def register_kv_caches(self, caches):
         worker = self._get_worker()
