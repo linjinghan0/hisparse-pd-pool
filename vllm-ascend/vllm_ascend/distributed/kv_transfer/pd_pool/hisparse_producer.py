@@ -146,6 +146,10 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         config.kv_transfer_config = copy(transfer)
         config.kv_transfer_config.kv_connector_extra_config = dict(extra)
         super().__init__(config, role, kv_cache_config)
+        if self.scheduler is not None:
+            # Publish new full pages before handoff even when restoring a prefix.
+            # Keep the PD scheduler's bulk block-table handling unchanged.
+            self.scheduler.pool.allow_pd_save_with_load = True
         if self.worker is not None:
             try:
                 self.main = _main_layout(kv_cache_config.kv_cache_groups)

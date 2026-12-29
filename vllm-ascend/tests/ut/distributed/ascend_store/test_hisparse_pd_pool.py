@@ -18,12 +18,15 @@ except ModuleNotFoundError as exc:
         raise
     raise unittest.SkipTest("Requires the vLLM R2 provider API") from exc
 
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole, KVConnectorTransferResults
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
-from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.metadata import KeyMetadata, LoadSpec
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.pool_scheduler import KVPoolScheduler
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.request_state import RequestTracker
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import MemcacheStoreLayoutIO
 from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_layout import SharedPoolLayout
+from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import HandoffReleases
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer import (
     HiSparseConnector,
@@ -85,6 +88,49 @@ class TestHiSparseProducer(unittest.TestCase):
         self.io.copy_save_layer(
             (session,), {name}, lambda gvas, addresses, sizes: self.store.batch_copy(gvas, addresses, sizes, 0)
         )
+
+    def test_restore_prefix_and_save_new_full_page(self):
+        config = SimpleNamespace(
+            instance_id="producer",
+            parallel_config=SimpleNamespace(world_size=1, distributed_executor_backend="uni"),
+            model_config=SimpleNamespace(enforce_eager=True),
+            speculative_config=None,
+            kv_transfer_config=SimpleNamespace(
+                kv_role="kv_producer", kv_connector_extra_config={"use_layerwise": True}
+            ),
+        )
+        pool = object.__new__(KVPoolScheduler)
+        pool.use_layerwise = False
+        pool.shared_pool_enabled = True
+        pool.layerwise_offload = pool.enable_partial_hash_hits = False
+        pool.hash_block_size = pool.cache_transfer_granularity = 128
+        pool.original_block_size = [128, 128]
+        pool._discard_partial_chunks = True
+        pool.num_hash_lookahead_tokens = 0
+
+        def init_scheduler(connector, *args):
+            connector.worker = None
+            connector.scheduler = SimpleNamespace(pool=pool)
+
+        with patch.object(LayerwisePoolConnector, "__init__", init_scheduler):
+            HiSparsePoolProducerConnector(config, KVConnectorRole.SCHEDULER, None)
+
+        # 4096 local + 128 restored + 226 computed, including one new full page and a 98-token tail.
+        tokens = list(range(4450))
+        request = SimpleNamespace(block_hashes=[bytes([i]) for i in range(34)])
+        for load_async in (False, True):
+            with self.subTest(load_async=load_async):
+                pool.load_async = load_async
+                tracker = RequestTracker(
+                    "r", len(tokens), allocated_block_ids_by_group=[list(range(1, 36)) for _ in range(2)]
+                )
+                load = LoadSpec(4096, 4224, True, 4224)
+                meta = pool._build_req_meta(tracker, request, load, tokens, skip_save=False)
+                self.assertFalse(pool.use_layerwise)
+                self.assertTrue(meta.load_spec.can_load)
+                self.assertEqual(meta.can_save, not load_async)
+                self.assertEqual(meta.shared_pool_prefix_end, 4224)
+                self.assertEqual(meta.save_end_token, 4352)
 
     def test_layerwise_publish_then_read_with_same_padding(self):
         session = self.io.begin(self.plans, writing=True)

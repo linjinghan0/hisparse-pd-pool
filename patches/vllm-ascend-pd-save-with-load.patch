@@ -1,0 +1,16 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+index 1062ab646f0fa57f4a265170830038bbd25ae294..ae99023445f2c3d876c6d59a469098e343e50660 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/pool_scheduler.py
+@@ -60,2 +60,3 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
+     shared_pool_enabled = False
++    allow_pd_save_with_load = False
+     shared_mtp_lookahead: int | None = None
+@@ -447,3 +448,6 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
+             enable_partial_hash_hits=self.enable_partial_hash_hits,
+-            allow_save_with_load=bool(getattr(self, "use_layerwise", False) and not getattr(self, "load_async", True)),
++            allow_save_with_load=bool(
++                (getattr(self, "use_layerwise", False) or getattr(self, "allow_pd_save_with_load", False))
++                and not getattr(self, "load_async", True)
++            ),
+         )
