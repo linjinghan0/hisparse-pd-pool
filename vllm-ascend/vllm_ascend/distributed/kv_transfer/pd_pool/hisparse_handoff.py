@@ -17,6 +17,32 @@ from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 
 # V2 keeps public full pages compatible and makes private tails handoff-specific.
 HISPARSE_HANDOFF_VERSION = 2
+# MTP sends exactly n-1 rows, including for an aligned prompt. The final
+# draft row depends on the first sampled token, which D chooses independently.
+HISPARSE_MTP_PROTOCOL = "hisparse_combined_mtp_v1"
+
+
+def mtp_tokens(config):
+    spec = config.speculative_config
+    if spec is None:
+        return 0
+    if (
+        spec.method != "mtp"
+        or type(spec.num_speculative_tokens) is not int
+        or spec.num_speculative_tokens not in (1, 3)
+        or config.num_prefill_lookahead_tokens != 1
+        or config.num_hash_lookahead_tokens != 1
+    ):
+        raise ValueError("HiSparse PD supports MTP widths 1 and 3 only with one-token prefill and hash lookahead")
+    return spec.num_speculative_tokens
+
+
+def pool_prefix(prefix, mtp):
+    if not isinstance(prefix, str) or not prefix:
+        raise ValueError("HiSparse PD requires a cache_prefix identifying the model and weights")
+    if mtp == 3:
+        return f"{HISPARSE_MTP_PROTOCOL}/width3/{prefix}"
+    return f"{HISPARSE_MTP_PROTOCOL}/{prefix}" if mtp else prefix
 
 
 def handoff_tail_digest(prompt: str, handoff_id: str) -> str:
@@ -67,6 +93,11 @@ class Handoff:
     main: tuple[str, ...]
     indexer: tuple[str, ...]
     index_block: int
+    omit_replay: bool = False
+
+    @property
+    def stored_end(self):
+        return self.import_end if self.omit_replay else self.tokens
 
     @property
     def import_end(self):
@@ -133,19 +164,23 @@ def discover_format(raw, main_block, index_block, hash_block):
     return Format.from_groups(groups)
 
 
-def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index_block, hash_block):
+def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index_block, hash_block, mtp=0):
     params = request.kv_transfer_params
     info = params.get("hisparse_pd") or {}
     n = len(request.prompt_token_ids)
     identity = params.get("pool_pd_handoff_id")
+    protocol = HISPARSE_MTP_PROTOCOL if mtp else POOL_PD_PROTOCOL
+    remote_mtp = params.get("pool_pd_mtp_tokens", 0)
+    stored = n - 1 if mtp else n
     if (
         not isinstance(identity, str)
         or not identity
         or not n
-        or params.get("pool_pd_protocol") != POOL_PD_PROTOCOL
+        or params.get("pool_pd_protocol") != protocol
         or params.get("pool_pd_store_tp") != 1
         or params.get("remote_num_prompt_tokens") != n
-        or params.get("pool_pd_mtp_tokens", 0)
+        or type(remote_mtp) is not int
+        or remote_mtp != mtp
         or info.get("version") != HISPARSE_HANDOFF_VERSION
         or info.get("layout") != expected_layout
         or info.get("hash_block") != hash_block
@@ -162,7 +197,9 @@ def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index
     def keys(role):
         gid, family, block = groups[role]
         meta = KeyMetadata(model, 0, 0, 0, gid, cache_family=family)
-        full, tail = divmod(n, block)
+        full, tail = divmod(stored, block)
+        if full * block > len(request.block_hashes) * hash_block:
+            raise ValueError("Incomplete HiSparse prompt hashes")
         result = [
             PoolKey(meta, block_hash_to_str(request.block_hashes[end // hash_block - 1])).to_string()
             for end in range(block, full * block + 1, block)
@@ -172,4 +209,4 @@ def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index
             result.append(PoolKey(meta, SharedPoolLayout.partial_digest(digest, tail)).to_string())
         return tuple(result)
 
-    return Handoff(identity, n, keys("main"), keys("indexer"), groups["indexer"][2])
+    return Handoff(identity, n, keys("main"), keys("indexer"), groups["indexer"][2], omit_replay=bool(mtp))

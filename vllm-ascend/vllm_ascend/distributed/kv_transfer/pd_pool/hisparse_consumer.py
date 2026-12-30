@@ -22,6 +22,8 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import (
     decode_handoff,
     discover_format,
     layout_id,
+    mtp_tokens,
+    pool_prefix,
     prefix_hit,
     schema_key,
 )
@@ -132,7 +134,7 @@ class IndexerDestination:
                 continue
             if block_id <= 0:
                 raise ValueError("Null Indexer destination")
-            rows = min(source.index_block, source.tokens - start)
+            rows = min(source.index_block, source.stored_end - start)
             ptrs, lengths = self.descriptors(block_id, offset, rows)
             keys.append(key)
             addresses.append(ptrs)
@@ -146,19 +148,21 @@ class IndexerDestination:
 class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
     """Keep R2's connector name so its Host provider and transfer engine stay active."""
 
+    mtp = 0
+
     def __init__(self, vllm_config, role, kv_cache_config):
         transfer = vllm_config.kv_transfer_config
         extra = transfer.kv_connector_extra_config
         if (
             transfer.kv_role != "kv_consumer"
-            or vllm_config.speculative_config is not None
             or extra.get("host_pool_provider", {}).get("provider") != "ascend_memcache"
         ):
-            raise ValueError("HiSparse PD requires the MemCache consumer without speculation")
+            raise ValueError("HiSparse PD requires the MemCache consumer")
+        self.mtp = mtp_tokens(vllm_config)
         (self.host_gid,) = kv_cache_config.host_group_ids
         (self.index_gid,) = [i for i, g in enumerate(kv_cache_config.kv_cache_groups) if g.role == "hisparse_indexer"]
         self.index_group = kv_cache_config.kv_cache_groups[self.index_gid]
-        self.prefix = extra["cache_prefix"]
+        self.prefix = pool_prefix(extra["cache_prefix"], self.mtp)
         self.tp = topology(vllm_config)
         self.model = vllm_config.model_config.model.split("/")[-1]
         _, self.hash_block = resolve_kv_cache_block_sizes(kv_cache_config, vllm_config)
@@ -295,6 +299,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
                 main=self.main,
                 index_block=self.index_group.block_size,
                 hash_block=self.hash_block,
+                mtp=self.mtp,
             )
         except (KeyError, ValueError, TypeError, AttributeError, IndexError):
             # R2 rejects this request via its recompute limit. Do not let a
@@ -362,8 +367,12 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
             req = scheduler.requests[rid]
             # Async scheduling can run ahead of the hashes confirmed by the
             # engine. Retry those boundaries on the next scheduled step.
-            end = min(starts[rid] + count, req.num_tokens, len(req.block_hashes) * self.hash_block)
-            cursor = self.cursors.get(rid, req.num_prompt_tokens)
+            # Draft row i consumes token i+1. A proposal or an async placeholder
+            # cannot seal it. D owns the replay row even for an aligned prompt.
+            # A reused MTP module reads one future token even with three proposals.
+            lookahead = int(bool(self.mtp))  # validated by mtp_tokens at both endpoints
+            end = min(starts[rid] + count, req.num_tokens - lookahead, len(req.block_hashes) * self.hash_block)
+            cursor = self.cursors.get(rid, req.num_prompt_tokens - lookahead)
             if end <= cursor:
                 continue
             plans.extend(
@@ -378,6 +387,7 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
                     self.index_group.block_size,
                     self.model,
                     self.hash_block,
+                    lookahead=lookahead,
                 )
             )
             self.cursors[rid] = end
@@ -442,6 +452,16 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
 
     def finish_forward(self):
         super().finish_forward()
+        if not self.mtp:
+            self._publish_completed_pages()
+
+    def wait_for_save(self):
+        super().wait_for_save()
+        if self.mtp:
+            # MRV2 invokes this from finalize_step after draft KV writes.
+            self._publish_completed_pages()
+
+    def _publish_completed_pages(self):
         saves = self._get_connector_metadata().saves
         if not saves or not self.leader:
             return

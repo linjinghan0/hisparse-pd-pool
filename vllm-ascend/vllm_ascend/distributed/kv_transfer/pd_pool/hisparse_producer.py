@@ -9,6 +9,7 @@ from copy import copy
 from dataclasses import replace
 from time import monotonic
 
+import torch
 from vllm.logger import logger
 from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
@@ -17,12 +18,16 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
     MemCacheAllocationError,
     MemcacheStoreLayoutIO,
 )
+from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_transfer import shared_draft_names
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import (
+    HISPARSE_MTP_PROTOCOL,
     describe,
     format_prefix,
     handoff_tail_digest,
+    mtp_tokens,
+    pool_prefix,
     schema_key,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
@@ -61,11 +66,29 @@ def _main_layout(groups) -> MainKVLayout:
 class HiSparseProducerIO(MemcacheStoreLayoutIO):
     """Preserve #21000's descriptors, send queue, range accounting and publication."""
 
-    def __init__(self, original, layout: MainKVLayout, pool_gva: int):
+    def __init__(self, original, layout: MainKVLayout, pool_gva: int, *, draft_owners=()):
         super().__init__(original.backend, original.lease_ttl_ms, original.max_segments)
         self.layout = layout
         self.pool_gva = pool_gva
         self.owners = frozenset(layout.layers)
+        self.draft_owners = frozenset(draft_owners)
+
+    def copy_save_layer(self, sessions, owners, send):
+        # Only target components may overlap the target forward. Some draft
+        # implementations omit layer callbacks or reuse target layer indices.
+        return super().copy_save_layer(sessions, owners - self.draft_owners, send)
+
+    def finish(self, session):
+        # Called after the sender drains and MRV2 finishes the draft forward.
+        # A full page and its tail are both invisible until every owner copied.
+        if self.draft_owners and session.writing and session.plans and not session.closed:
+            try:
+                torch.npu.current_stream().synchronize()
+                self.copy(session, self.draft_owners)
+            except Exception:
+                self.abort(session)
+                raise
+        super().finish(session)
 
     def _prepare(self, plan):
         if not plan.segments or plan.segments[0].owner not in self.owners:
@@ -114,6 +137,10 @@ class HiSparseProducerIO(MemcacheStoreLayoutIO):
                 else gva
                 for plan, gva in zip(session.plans, session.gvas, strict=True)
             )
+            if self.draft_owners and not writing:
+                # Restore draft history before any draft prefill. A later
+                # layer callback skips these already completed ranges.
+                self.copy(session, self.draft_owners)
         except Exception:
             self.abort(session)
             raise
@@ -123,26 +150,28 @@ class HiSparseProducerIO(MemcacheStoreLayoutIO):
 class HiSparsePoolProducerConnector(LayerwisePoolConnector):
     """Use a separate Store namespace without changing ordinary PD or 1A."""
 
+    mtp = 0
+
     def __init__(self, vllm_config, role, kv_cache_config):
         transfer = vllm_config.kv_transfer_config
         extra = transfer.kv_connector_extra_config
         parallel = vllm_config.parallel_config
+        self.mtp = mtp_tokens(vllm_config)
         self.tp = topology(vllm_config)
         self.remote = parallel.distributed_executor_backend == "mp"
         self.server = None
         if (
             transfer.kv_role != "kv_producer"
             or extra.get("store_tp_size", self.tp) != self.tp
-            or extra.get("use_layerwise") is not True
+            or (not self.mtp and extra.get("use_layerwise") is not True)
             or not vllm_config.model_config.enforce_eager
-            or vllm_config.speculative_config is not None
         ):
-            raise ValueError(
-                "HiSparse PD producer requires store_tp_size equal to TP, layerwise saves and no speculation"
-            )
+            raise ValueError("HiSparse PD requires eager P, store_tp_size equal to TP and layerwise saves without MTP")
         # Scheduler groups may contain only representative specs.
         self.main = None
         prefix = extra.get("cache_prefix")
+        if self.mtp:
+            prefix = pool_prefix(prefix, self.mtp)
         self.prefix = prefix
         self.instance = replica_id(vllm_config)
         # BM is joined inside KVPoolWorker. Only the worker constructs the
@@ -155,6 +184,8 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
             # Publish new full pages before handoff even when restoring a prefix.
             # Keep the PD scheduler's bulk block-table handling unchanged.
             self.scheduler.pool.allow_pd_save_with_load = True
+            if self.mtp:
+                self.scheduler.handoff_protocol = HISPARSE_MTP_PROTOCOL
         if self.worker is not None:
             try:
                 self.main = _main_layout(kv_cache_config.kv_cache_groups)
@@ -196,7 +227,15 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         transfer = worker.transfer
         if transfer.layouts:
             raise RuntimeError("HiSparse PD caches are already registered")
-        transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva)
+        deferred = ()
+        if self.mtp:
+            modules = self._vllm_config.compilation_config.static_forward_context
+            draft = shared_draft_names(worker.pool.kv_cache_config, modules)
+            if not draft.intersection(self.main.layers):
+                raise ValueError("HiSparse PD MTP requires an explicitly registered draft Main KV layer")
+            if transfer.layerwise:
+                deferred = draft
+        transfer.io = HiSparseProducerIO(transfer.io, self.main, self.pool_gva, draft_owners=deferred)
         super().register_kv_caches(caches)
         info = describe(transfer, self.main, self.prefix, self.pool_gva)
         if worker.pool.tp_rank == 0:
@@ -225,6 +264,11 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
         metadata = super().build_connector_meta(scheduler_output)
         for request in metadata.tails:
             request.tail_digest = handoff_tail_digest(request.prompt_digest, request.handoff_id)
+            if self.mtp:
+                request.cache_tokens = request.prompt_tokens - 1
+                if not request.cache_tokens:
+                    # A one-token prompt has nothing to transfer or pin.
+                    request.handoff_ttl_s = 0
         return metadata
 
     def wait_for_save(self):

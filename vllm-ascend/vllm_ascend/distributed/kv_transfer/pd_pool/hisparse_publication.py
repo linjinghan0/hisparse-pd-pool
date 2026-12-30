@@ -43,10 +43,12 @@ class Save:
     rows: int = 0
 
 
-def plan_saves(request, fmt, start, stop, coordinator, state, index_gid, index_block, model, hash_block):
-    """Only complete chunks beyond the prompt, including a tail completed by decode."""
-    stop = min(stop, request.num_tokens, len(request.block_hashes) * hash_block)
-    start = max(request.num_prompt_tokens, start)
+def plan_saves(
+    request, fmt, start, stop, coordinator, state, index_gid, index_block, model, hash_block, *, lookahead=0
+):
+    """Publish complete chunks after the imported prefix, including the replay row."""
+    stop = min(stop, request.num_tokens - lookahead, len(request.block_hashes) * hash_block)
+    start = max(request.num_prompt_tokens - lookahead, start)
     plans = []
     for family in (fmt.main, fmt.indexer):
         chunk = family.chunk

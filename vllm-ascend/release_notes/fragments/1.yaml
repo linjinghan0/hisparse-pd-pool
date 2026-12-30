@@ -25,3 +25,12 @@ entries:
       On A3, HiSparse P/D users can opt into `FULL_DECODE_ONLY` on a TP1
       decode worker with the `uni` executor and `eager_host_mirror=false`.
       Keep prefill in eager mode. Other topologies still require eager execution.
+  - category: feature
+    text: >-
+      HiSparse P/D users on A3 can enable MTP with three proposals by passing
+      `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
+      to both services. Use a model with one token of prefill and hash
+      lookahead. Keep prefill in eager mode. Decode can use
+      `FULL_DECODE_ONLY` with the TP1 `uni` configuration above.
+      Both services must use the same MTP width. Existing deployments
+      leave MTP disabled unless configured.

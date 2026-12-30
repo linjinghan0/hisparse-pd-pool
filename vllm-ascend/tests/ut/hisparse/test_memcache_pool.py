@@ -635,14 +635,14 @@ class TestMemCacheDecodeGraph(unittest.TestCase):
             MemCacheTransfer(store, torch.device("cpu")),
             8,
             128,
-            {"layer_0": 656, "layer_1": 656},
+            {"main": 656, "draft": 656},
             dram_pool_gva=store.POOL_GVA,
             mapper=store.map_device,
             fixed_window=True,
         )
         binding.deadline = deadline()
         layer = binding.layer(
-            "layer_1",
+            "draft",
             SimpleNamespace(row_width=656, kv_dtype=torch.uint8, hot=SimpleNamespace(block_size=128), rows_per_unit=1),
         )
         captured = (layer.device_ptr, layer.rows)

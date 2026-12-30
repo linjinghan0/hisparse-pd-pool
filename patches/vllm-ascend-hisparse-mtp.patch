@@ -1,0 +1,24 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/shared_transfer.py b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/shared_transfer.py
+index 0e86c8ac732062b8249aabbde873608c77169c8a..7cabd9d58b15e7975849c5334aaa4de3a65b0148 100644
+--- a/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/shared_transfer.py
++++ b/vllm_ascend/distributed/kv_transfer/kv_pool/ascend_store/shared_transfer.py
+@@ -404,5 +404,13 @@ class SharedPoolTransfer:
+         mtp_cache = transfers_mtp_cache(worker.vllm_config)
++        # HiSparse addresses all layers of a Host page at fixed offsets from
++        # one base. R2 hashes the next token into every combined MTP page.
++        combined = (
++            getattr(worker.vllm_config.kv_transfer_config, "kv_connector", None) == "HiSparsePoolProducerConnector"
++            and getattr(getattr(worker.vllm_config, "speculative_config", None), "method", None) == "mtp"
++        )
++        if combined and (not draft_names or worker.vllm_config.num_hash_lookahead_tokens != 1):
++            raise ValueError("HiSparse PD requires draft caches and a one-token lookahead hash")
+         for gid, group in enumerate(config.kv_cache_groups):
+             is_circular = issubclass(group.manager_cls, CircularBufferManager)
+-            target = target_group_specs(group, draft_names)
++            target = group.kv_cache_specs if combined else target_group_specs(group, draft_names)
+             self._register_group(
+@@ -440,3 +448,3 @@ class SharedPoolTransfer:
+             specs = {name: spec for layout in layouts for name, spec in layout.specs.items()}
+-            self.layer_bundles = build_layer_cache_bundles(specs)
++            self.layer_bundles = build_layer_cache_bundles(specs, draft_names if combined else None)
+         if self._prefetch_enabled:
