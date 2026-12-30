@@ -1,0 +1,26 @@
+diff --git a/vllm_ascend/distributed/kv_transfer/pd_pool/metadata.py b/vllm_ascend/distributed/kv_transfer/pd_pool/metadata.py
+index 2b7e4c9b21db5cf00b36bba34f4514e8c9c643b3..62873975df262cdefcdfe57865141cdbd8f76452 100644
+--- a/vllm_ascend/distributed/kv_transfer/pd_pool/metadata.py
++++ b/vllm_ascend/distributed/kv_transfer/pd_pool/metadata.py
+@@ -72,2 +72,3 @@ class PoolPDRequest:
+     handoff_schema: str | None = None
++    tail_digest: str | None = None
+
+diff --git a/vllm_ascend/distributed/kv_transfer/pd_pool/worker.py b/vllm_ascend/distributed/kv_transfer/pd_pool/worker.py
+index 4c182d3523a392e186706d916b522fc771751af3..ccd9f693e63816bf5f41541aae920d312d66c99a 100644
+--- a/vllm_ascend/distributed/kv_transfer/pd_pool/worker.py
++++ b/vllm_ascend/distributed/kv_transfer/pd_pool/worker.py
+@@ -113,9 +113,9 @@ class PoolPDWorker:
+                     raise ValueError("PD tail requires a private destination block")
++                # Publication and lease protection must use the same tail identity.
++                tail_digest = request.tail_digest or request.prompt_digest
+                 if keys_only:
+-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
++                    add_keys(layout, layout.object_keys(layout.partial_digest(tail_digest, remainder)))
+                 else:
+                     plans.extend(
+-                        layout.partial_objects(
+-                            complete * layout.chunk_size, blocks[complete], request.prompt_digest, remainder
+-                        )
++                        layout.partial_objects(complete * layout.chunk_size, blocks[complete], tail_digest, remainder)
+                     )

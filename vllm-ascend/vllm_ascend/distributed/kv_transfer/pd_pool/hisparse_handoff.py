@@ -15,6 +15,16 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import For
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL, prompt_digest
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
 
+# V2 keeps public full pages compatible and makes private tails handoff-specific.
+HISPARSE_HANDOFF_VERSION = 2
+
+
+def handoff_tail_digest(prompt: str, handoff_id: str) -> str:
+    """Distinguish new P computations of one prompt without changing full-page keys."""
+    if not isinstance(handoff_id, str) or not handoff_id:
+        raise ValueError("Missing HiSparse tail handoff ID")
+    return hashlib.sha256(f"hisparse-tail-v2:{prompt}:{handoff_id}".encode()).hexdigest()
+
 
 def format_prefix(prefix, pool_gva):
     if not isinstance(prefix, str) or not prefix:
@@ -47,7 +57,7 @@ def describe(transfer, main, prefix, pool_gva):
         groups[role] = [gid, layout.family, layout.chunk_size]
     if set(groups) != {"main", "indexer"}:
         raise ValueError("HiSparse PD needs Main KV and Indexer")
-    return dict(version=1, layout=layout_id(prefix, main, indexer, pool_gva), groups=groups)
+    return dict(version=HISPARSE_HANDOFF_VERSION, layout=layout_id(prefix, main, indexer, pool_gva), groups=groups)
 
 
 @dataclass(frozen=True)
@@ -136,7 +146,7 @@ def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index
         or params.get("pool_pd_store_tp") != 1
         or params.get("remote_num_prompt_tokens") != n
         or params.get("pool_pd_mtp_tokens", 0)
-        or info.get("version") != 1
+        or info.get("version") != HISPARSE_HANDOFF_VERSION
         or info.get("layout") != expected_layout
         or info.get("hash_block") != hash_block
         or info.get("model") != model
@@ -158,7 +168,8 @@ def decode_handoff(request, *, model, expected_layout, main: MainKVLayout, index
             for end in range(block, full * block + 1, block)
         ]
         if tail:
-            result.append(PoolKey(meta, SharedPoolLayout.partial_digest(info["prompt"], tail)).to_string())
+            digest = handoff_tail_digest(info["prompt"], identity)
+            result.append(PoolKey(meta, SharedPoolLayout.partial_digest(digest, tail)).to_string())
         return tuple(result)
 
     return Handoff(identity, n, keys("main"), keys("indexer"), groups["indexer"][2])

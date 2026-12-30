@@ -38,6 +38,7 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import (
     Handoff,
     decode_handoff,
     describe,
+    handoff_tail_digest,
     layout_id,
     prefix_hit,
 )
@@ -47,7 +48,8 @@ from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer import (
     _main_layout,
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_publication import Family, Format, plan_saves, publish
-from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL
+from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import POOL_PD_PROTOCOL, PoolPDRequest
+from vllm_ascend.distributed.kv_transfer.pd_pool.worker import PoolPDWorker
 from vllm_ascend.hisparse.memcache_pool import MemCacheBinding, MemCacheScheduler, MemCacheWorker
 from vllm_ascend.hisparse.memcache_refs import page_ref
 from vllm_ascend.hisparse.memcache_transfer import MemCacheTransfer
@@ -164,6 +166,19 @@ class TestHiSparseProducer(unittest.TestCase):
                     self.io.finish(session)
                 self.assertFalse(self.store.readable)
 
+    def test_compact_tail_is_private_to_handoff(self):
+        connector = object.__new__(HiSparsePoolProducerConnector)
+        tails = [SimpleNamespace(prompt_digest="same", handoff_id=k) for k in ("first", "second", "first")]
+        meta = SimpleNamespace(tails=tails)
+        with patch.object(LayerwisePoolConnector, "build_connector_meta", return_value=meta):
+            self.assertIs(connector.build_connector_meta(None), meta)
+        self.assertEqual(tails[0].tail_digest, handoff_tail_digest("same", "first"))
+        self.assertEqual(tails[0].tail_digest, tails[2].tail_digest)
+        self.assertNotEqual(tails[0].tail_digest, tails[1].tail_digest)
+        self.assertEqual(tails[0].prompt_digest, "same")
+        with self.assertRaisesRegex(ValueError, "Missing"):
+            handoff_tail_digest("same", "")
+
     def test_wire_keys_and_batched_indexer_components(self):
         name = "layers.0.indexer"
         indexer = SharedPoolLayout(
@@ -204,6 +219,18 @@ class TestHiSparseProducer(unittest.TestCase):
         )
         with patch("vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff.prompt_digest", return_value="tail"):
             source = decode_handoff(request, **kwargs)
+            request.kv_transfer_params["pool_pd_handoff_id"] = "another"
+            other = decode_handoff(request, **kwargs)
+            self.assertEqual(source.main[0], other.main[0])
+            self.assertEqual(source.indexer[0], other.indexer[0])
+            self.assertNotEqual(source.main[1], other.main[1])
+            self.assertNotEqual(source.indexer[1], other.indexer[1])
+            request.kv_transfer_params["pool_pd_handoff_id"] = "handoff"
+            self.assertEqual(decode_handoff(request, **kwargs), source)
+            request.kv_transfer_params["hisparse_pd"]["version"] = 1
+            with self.assertRaisesRegex(ValueError, "Incompatible"):
+                decode_handoff(request, **kwargs)
+            request.kv_transfer_params["hisparse_pd"]["version"] = info["version"]
             with self.assertRaisesRegex(ValueError, "Incompatible"):
                 decode_handoff(
                     request,
@@ -212,8 +239,20 @@ class TestHiSparseProducer(unittest.TestCase):
             request.kv_transfer_params["pool_pd_schema"] = "wrong"
             with self.assertRaisesRegex(ValueError, "schema"):
                 decode_handoff(request, **kwargs)
-        self.assertEqual(source.main, (self.layout.key(0, "616263"), self.layout.key(0, "partial_7_tail")))
-        plans = indexer.objects(0, 1, "616263") + indexer.partial_objects(128, 2, "tail", 7)
+        digest = handoff_tail_digest("tail", "handoff")
+        self.assertEqual(source.main, (self.layout.key(0, "616263"), self.layout.key(0, f"partial_7_{digest}")))
+        producer = object.__new__(PoolPDWorker)
+        producer.transfer = SimpleNamespace(request_state_layouts=lambda: (), prefix_layouts=lambda _: layouts)
+        req = PoolPDRequest("first", 135, "tail", [[1, 2], [1, 2]], [b"abc"], store_tp=1, tail_digest=digest)
+        # Both real writes and pre-handoff pinning must agree with the D reader.
+        writes = producer._plans(req, tail_only=True, writing=True)
+        self.assertEqual(tuple(p.key for p in writes), (source.main[-1], source.indexer[-1]))
+        keys = producer._plans(req, tail_only=False, writing=True, keys_only=True)
+        self.assertEqual(keys, source.keys)
+        req.tail_digest = None
+        legacy = producer._plans(req, tail_only=True, writing=True)
+        self.assertEqual(legacy[0].key, self.layout.key(0, "partial_7_tail"))
+        plans = indexer.objects(0, 1, "616263") + indexer.partial_objects(128, 2, digest, 7)
         session = self.io.begin(plans, writing=True)
         self.send(session, name)
         self.io.finish(session)

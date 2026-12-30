@@ -19,7 +19,12 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.ascend_store.shared_io import (
 )
 from vllm_ascend.distributed.kv_transfer.pd_pool.connector import LayerwisePoolConnector
 from vllm_ascend.distributed.kv_transfer.pd_pool.handoff import pin, unpin
-from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import describe, format_prefix, schema_key
+from vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_handoff import (
+    describe,
+    format_prefix,
+    handoff_tail_digest,
+    schema_key,
+)
 from vllm_ascend.distributed.kv_transfer.pd_pool.metadata import prompt_digest
 from vllm_ascend.hisparse.memcache_ipc import RankClient, RankServer, endpoint, replica_id, topology
 from vllm_ascend.hisparse.memcache_layout import MainKVLayout
@@ -215,6 +220,12 @@ class HiSparsePoolProducerConnector(LayerwisePoolConnector):
             )
         else:
             _PRODUCER_FORMATS[self.instance] = info
+
+    def build_connector_meta(self, scheduler_output):
+        metadata = super().build_connector_meta(scheduler_output)
+        for request in metadata.tails:
+            request.tail_digest = handoff_tail_digest(request.prompt_digest, request.handoff_id)
+        return metadata
 
     def wait_for_save(self):
         worker = self._get_worker()

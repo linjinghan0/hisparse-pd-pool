@@ -10,7 +10,9 @@ entries:
       unchanged. For P/D, select the connector modules
       `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer` and
       `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer`
-      with the same `cache_prefix`. The producer writes by layer. Decode
+      with the same `cache_prefix`. Upgrade both ends together for handoff
+      version 2. Repeated prompts share full pages and keep each handoff
+      separate for partial Main and Indexer pages. The producer writes by layer. Decode
       borrows full Main pages, restores writable tails privately and loads
       Indexer components in one batch per rank. The experimental provider
       supports independent DP engines and replicated MLA within one local
