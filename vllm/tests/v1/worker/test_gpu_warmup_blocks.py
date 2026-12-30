@@ -918,3 +918,39 @@ def test_kernel_warmup_uses_the_null_block_while_writes_go_there(monkeypatch):
     device_ids, host_ids = _block_ids_per_group(outputs, num_groups=2)
     assert device_ids and host_ids and set(device_ids + host_ids) == {0}
     assert cache.commits == []
+
+
+@pytest.mark.parametrize("host_index", [0, 1, 2])
+def test_warmup_null_only_group_does_not_limit_device_blocks(host_index, monkeypatch):
+    """An address-only host group must not reduce the warmup batch size."""
+    groups = [_attention_group(), _circular_group()]
+    groups.insert(host_index, _host_group(block_size=2))
+    runner = _make_runner(groups, num_lookahead_tokens=0)
+    runner.kv_cache_config.hisparse_host_num_blocks = 1
+    runner.block_tables.warmup_null_group_ids = (host_index,)
+    outputs: list[SchedulerOutput] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup._warmup_kernels(runner, outputs.append, lambda grammar_output: None)
+
+    assert outputs
+    assert len(outputs[0].scheduled_new_reqs) == runner.scheduler_config.max_num_seqs
+    ids = _block_ids_per_group(outputs, num_groups=3)
+    host_ids = ids.pop(host_index)
+    assert len(host_ids) > runner.scheduler_config.max_num_seqs
+    assert set(host_ids) == {0}
+    device_ids = ids[0] + ids[1]
+    assert ids[0] and ids[1]
+    assert sorted(device_ids) == list(range(1, len(device_ids) + 1))
+
+
+def test_warmup_null_group_keeps_table_lengths_and_device_limit():
+    runner = _make_runner([_host_group(), _attention_group()], num_lookahead_tokens=0)
+    runner.kv_cache_config.hisparse_host_num_blocks = 256
+    runner.block_tables.warmup_null_group_ids = (0,)
+    runner.extensible_kv_cache = _StubExtensibleCache(7)
+    blocks = warmup._WarmupBlockIds(runner)
+    assert blocks.num_reqs_fitting([200, 2]) == 3
+    assert list(map(list, blocks.alloc([3, 2]))) == [[0, 0, 0], [1, 2]]
+    assert list(map(list, blocks.alloc([0, 1]))) == [[], [3]]
+    assert list(map(list, blocks.alloc([1, 0]))) == [[0], []]

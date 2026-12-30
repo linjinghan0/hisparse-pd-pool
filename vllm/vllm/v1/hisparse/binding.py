@@ -443,6 +443,11 @@ def bind_hisparse_kv_caches(
     for cache_handle in cache_handles:
         cache_handle.host_block_table = block_tables.input_block_tables[host_group_id]
         cache_handle.mirror_slot_mapping = block_tables.slot_mappings[host_group_id]
+    # Warmup bypasses scheduler reservations. An address-only pool
+    # guarantees a mapping only for the null block.
+    block_tables.warmup_null_group_ids = (
+        (host_group_id,) if host_pool.registered is None else ()
+    )
     return cache_handles
 
 

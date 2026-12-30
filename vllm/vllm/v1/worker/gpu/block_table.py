@@ -34,6 +34,8 @@ def make_slot_mappings(
 class BlockTables:
     # Set by warmups so their KV writes land in the null block.
     redirect_writes_to_null_block = False
+    # Groups whose non-null blocks require a scheduler reservation.
+    warmup_null_group_ids: tuple[int, ...] = ()
 
     def __init__(
         self,
