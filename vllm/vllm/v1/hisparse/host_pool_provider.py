@@ -228,12 +228,13 @@ def create_host_pool_provider(
     pool = get_hisparse_host_pool_config(vllm_config.kv_transfer_config)
     if pool is None or pool.provider is None:
         return None
+    backend = get_hisparse_backend()
     if (
         kv_cache_config.hisparse_shared_host_pool
         or vllm_config.parallel_config.world_size != 1
-    ):
+    ) and pool.provider not in getattr(backend, "multi_worker_host_pool_providers", ()):
         raise ValueError("HiSparse host pool providers require one worker per engine")
-    endpoint = get_hisparse_backend().create_host_pool_provider(
+    endpoint = backend.create_host_pool_provider(
         pool.provider, vllm_config, kv_cache_config, is_worker=is_worker
     )
     methods = (
