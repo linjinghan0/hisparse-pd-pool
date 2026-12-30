@@ -15,6 +15,8 @@
 # limitations under the License.
 
 
+from importlib.util import find_spec
+
 import vllm_ascend.patch.platform.patch_distributed  # noqa
 import vllm_ascend.patch.platform.patch_kimi_k31_config  # noqa
 import vllm_ascend.patch.platform.patch_kv_cache_admission  # noqa
@@ -42,7 +44,12 @@ import vllm_ascend.patch.platform.patch_fused_moe  # noqa
 # The Ascend Engram adapter requires `vllm.config.engram` (vLLM main/v0.31.0+).
 import vllm_ascend.patch.platform.patch_engram_config  # noqa
 
-import vllm_ascend.patch.platform.patch_example_connector  # noqa
+# R2 moved the example connector and added guarded file access.
+# Keep that implementation intact. The legacy patch targets only the old API.
+if find_spec("vllm.distributed.ec_transfer.ec_connector.example_connector") is not None:
+    import vllm_ascend.patch.platform.patch_example_connector  # noqa
+elif find_spec("vllm.distributed.ec_transfer.ec_connector.example.connector") is None:
+    raise ImportError("No supported vLLM EC example connector found")
 
 # ** File: platform/patch_kv_cache_owner_map.py **
 # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

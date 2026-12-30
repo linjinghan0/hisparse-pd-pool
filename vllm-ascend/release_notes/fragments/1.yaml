@@ -1,0 +1,36 @@
+pr: 1
+entries:
+  - category: feature
+    text: >-
+      HiSparse users testing the vLLM R2 provider API on Ascend A3
+      can select `ascend_memcache` to map Main KV through the existing
+      Resolve and Gather kernels. The worker queries the joined Host window
+      with `get_dram_pool_gva()`. Older SDKs require an explicit
+      `host_pool_provider.dram_pool_gva`. The default Host tensor path is
+      unchanged. For P/D, select the connector modules
+      `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_producer` and
+      `vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer`
+      with the same `cache_prefix`. Upgrade both ends together for handoff
+      version 2. Repeated prompts share full pages and keep each handoff
+      separate for partial Main and Indexer pages. The producer writes by layer. Decode
+      borrows full Main pages, restores writable tails privately and loads
+      Indexer components in one batch per rank. The experimental provider
+      supports independent DP engines and replicated MLA within one local
+      TP group per engine. Multi-worker mode requires the R2 provider patch.
+      Set `save_decode_cache` to false to disable full decode chunk
+      publication. Set `enable_lookup` to true on D for ordinary prefix
+      lookup. Use sessions shorter than 59 minutes until renewal is available.
+  - category: feature
+    text: >-
+      On A3, HiSparse P/D users can opt into `FULL_DECODE_ONLY` on a TP1
+      decode worker with the `uni` executor and `eager_host_mirror=false`.
+      Keep prefill in eager mode. Other topologies still require eager execution.
+  - category: feature
+    text: >-
+      HiSparse P/D users on A3 can enable MTP with three proposals by passing
+      `--speculative-config '{"method":"mtp","num_speculative_tokens":3}'`
+      to both services. Use a model with one token of prefill and hash
+      lookahead. Keep prefill in eager mode. Decode can use
+      `FULL_DECODE_ONLY` with the TP1 `uni` configuration above.
+      Both services must use the same MTP width. Existing deployments
+      leave MTP disabled unless configured.

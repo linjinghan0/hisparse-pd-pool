@@ -111,13 +111,13 @@ class PoolPDWorker:
                     raise ValueError("PD tail has no allocated block")
                 if unhashed is not None and blocks[complete] not in unhashed:
                     raise ValueError("PD tail requires a private destination block")
+                # Publication and lease protection must use the same tail identity.
+                tail_digest = request.tail_digest or request.prompt_digest
                 if keys_only:
-                    add_keys(layout, layout.object_keys(layout.partial_digest(request.prompt_digest, remainder)))
+                    add_keys(layout, layout.object_keys(layout.partial_digest(tail_digest, remainder)))
                 else:
                     plans.extend(
-                        layout.partial_objects(
-                            complete * layout.chunk_size, blocks[complete], request.prompt_digest, remainder
-                        )
+                        layout.partial_objects(complete * layout.chunk_size, blocks[complete], tail_digest, remainder)
                     )
         return tuple(plans)
 

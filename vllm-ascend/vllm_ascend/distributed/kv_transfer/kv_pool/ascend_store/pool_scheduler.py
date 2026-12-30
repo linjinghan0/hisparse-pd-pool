@@ -58,6 +58,7 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
     """Shared request tracking, metadata, and cache lifecycle for pool schedulers."""
 
     shared_pool_enabled = False
+    allow_pd_save_with_load = False
     shared_mtp_lookahead: int | None = None
 
     def __init__(
@@ -445,7 +446,10 @@ class BaseKVPoolScheduler(PoolCachePolicy, ABC):
             save_partial_block=self.layerwise_offload,
             hash_block_size=self.hash_block_size,
             enable_partial_hash_hits=self.enable_partial_hash_hits,
-            allow_save_with_load=bool(getattr(self, "use_layerwise", False) and not getattr(self, "load_async", True)),
+            allow_save_with_load=bool(
+                (getattr(self, "use_layerwise", False) or getattr(self, "allow_pd_save_with_load", False))
+                and not getattr(self, "load_async", True)
+            ),
         )
         if self.num_hash_lookahead_tokens > 0 and meta is not None and meta.token_ids is not None:
             start, end = meta.save_start_token, meta.save_end_token

@@ -680,6 +680,14 @@ class NPUModelRunner(GPUModelRunner):
         self.model_state.kvpp_runtime = self.kvpp
 
         if self.vllm_config.attention_config.hisparse_config is not None:
+            extra = getattr(self.vllm_config.kv_transfer_config, "kv_connector_extra_config", {})
+            provider = extra.get("host_pool_provider", {})
+            if provider.get("provider", "").strip() == "ascend_memcache":
+                from vllm.v1.hisparse.runtime import get_hisparse_host_pool
+
+                pool = get_hisparse_host_pool(self.vllm_config, self.kv_cache_config)
+                (group_id,) = self.kv_cache_config.host_group_ids
+                self.block_tables.bind_host_page_mapper(group_id, pool.binding)
             self.kv_connector = adapt_pcp_hisparse_connector(self)
             self.kv_connector = overlap_target_host_mirror(self)
 

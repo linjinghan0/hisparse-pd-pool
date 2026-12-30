@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """HiSparse NPU cache operations and fixed resolver workspaces.
 
-Decode planning and payload copies stay on the NPU, including during ACL graph
-replay. Workspaces are owned by the bound cache operations.
+Both registered tensors and device-only layer mappings use the original
+Gather kernel. No host-side expansion of the resolver's row plan is needed.
 """
 
 from __future__ import annotations
@@ -129,14 +129,16 @@ class HiSparseNPUOps:
 
     def __init__(
         self,
-        host_mapping: MappedHostTensor,
+        host_mapping: MappedHostTensor | None,
         workspace: ResolverWorkspace | None = None,
         *,
+        address_layer=None,
         attention_capacity: int = 0,
         attention_block_stride: int | None = None,
         attention_lengths: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         self.host_mapping = host_mapping
+        self.address_layer = address_layer
         self.workspace = workspace
         self.attention_capacity = attention_capacity
         self.attention_block_stride = attention_block_stride
@@ -144,6 +146,20 @@ class HiSparseNPUOps:
         self.overlap_host_cache: torch.Tensor | None = None
         self.urma_group = None
         self.urma_prefetch_workspace = None
+
+    def _layout(self, host_cache, hot_cache):
+        layer = self.address_layer
+        if layer is None:
+            return _cache_layout(host_cache, hot_cache)
+        _check_packed_cache(hot_cache)
+        if host_cache is not None or hot_cache.size(2) * hot_cache.element_size() != layer.row_bytes:
+            raise ValueError("Incompatible address-mode HiSparse row layout")
+        return (
+            layer.row_bytes,
+            hot_cache.size(1),
+            hot_cache.size(0) * hot_cache.size(1),
+            hot_cache.stride(0) * hot_cache.element_size(),
+        )
 
     def hisparse_resolve_residency(
         self,
@@ -185,7 +201,8 @@ class HiSparseNPUOps:
         workspace = self.workspace
         if workspace is None:
             raise RuntimeError("HiSparse resolver workspace must be prepared before forward")
-        _cache_layout(host_cache, hot_cache)
+        self._layout(host_cache, hot_cache)
+        host_rows = host_cache.size(0) if self.address_layer is None else self.address_layer.rows
         device = hot_cache.device
         _check_tensor(global_indices, "global_indices", device, (torch.int32,), ndim=2, contiguous=False)
         if global_indices.stride(1) != 1:
@@ -213,7 +230,7 @@ class HiSparseNPUOps:
             raise ValueError("HiSparse top-k must be positive")
         if workspace.first_refs.device != device:
             raise ValueError("HiSparse resolver workspace must be on the cache device")
-        if host_cache.size(0) >= 2**31:
+        if host_rows >= 2**31:
             raise ValueError("HiSparse host row IDs must fit int32")
         for name, tensor in (
             ("hot_indices", hot_indices),
@@ -301,7 +318,7 @@ class HiSparseNPUOps:
             arguments["swap_counts"],
             None,
             arguments["stats"],
-            arguments["host_cache"].shape[0],
+            arguments["host_rows"],
             arguments["hot_cache"].shape[1],
             arguments["source_block_size"],
             arguments["resident_block_size"],
@@ -346,9 +363,10 @@ class HiSparseNPUOps:
     def _gather(
         self, host_cache, hot_cache, source, destination, counts, mask, state, attention, attention_block
     ) -> None:
-        row_bytes, block_size, hot_rows, hot_stride = _cache_layout(host_cache, hot_cache)
+        row_bytes, block_size, hot_rows, hot_stride = self._layout(host_cache, hot_cache)
         device = hot_cache.device
-        if self.host_mapping.device != device:
+        mapping = self.host_mapping if self.address_layer is None else self.address_layer
+        if mapping is None or mapping.device != device:
             raise ValueError("HiSparse host registration must belong to the cache device")
         _check_tensor(source, "source", device, (torch.int32,), ndim=2)
         _check_tensor(destination, "destination", device, (torch.int32,), shape=source.shape)
@@ -367,12 +385,27 @@ class HiSparseNPUOps:
                 raise ValueError("HiSparse attention block stride must cover a physical block")
         if rows == 0 or topk == 0:
             return
+        if self.address_layer is None:
+            host_address = mapping.address_of(host_cache)
+            host_rows = host_cache.size(0)
+        else:
+            host_address = self.address_layer.device_ptr
+            host_rows = self.address_layer.rows
         # Prefill staging sizes vary with context length. Pass those dimensions
         # as runtime scalars while using constexpr geometry for the other paths.
         is_prefill = counts is None and state is None and attention is None
+        if is_prefill and self.address_layer is not None:
+            # R2 staging always prepends null rows. Pool page zero may belong
+            # to a different client. Redirect only these reads to our own
+            # null allocation, keeping the shared plan and Decode IDs intact.
+            binding = self.address_layer.binding
+            null_page = binding.blocks[0].page
+            if null_page:
+                is_null = (source >= 0) & (source < binding.block_size)
+                source = torch.where(is_null, source + null_page * binding.block_size, source)
         parallel_columns = min(topk, 128) if counts is not None else 0
         gather_rows_kernel[(parallel_columns, rows) if parallel_columns else (rows, topk)](
-            self.host_mapping.address_of(host_cache),
+            host_address,
             hot_cache.view(torch.uint8),
             source,
             destination,
@@ -380,7 +413,7 @@ class HiSparseNPUOps:
             mask if mask is not None else source,
             attention if attention is not None else source,
             state if state is not None else source,
-            HOST_ROWS=host_cache.size(0),
+            HOST_ROWS=host_rows,
             HOT_ROWS=0 if is_prefill else hot_rows,
             ROW_BYTES=row_bytes,
             HOT_BLOCK=block_size,

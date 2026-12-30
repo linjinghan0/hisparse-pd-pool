@@ -70,6 +70,7 @@ class PoolPDRequest:
     handoff_id: str | None = None
     store_tp: int | None = None
     handoff_schema: str | None = None
+    tail_digest: str | None = None
 
 
 @dataclass

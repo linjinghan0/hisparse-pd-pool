@@ -32,6 +32,22 @@ class AscendBlockTables(BlockTables):
     """Block table for Ascend NPUs."""
 
     block_sizes_tensor: torch.Tensor
+    _host_page_mapper = None
+
+    def bind_host_page_mapper(self, group_id, binding):
+        if self.cp_size != 1 or self.block_sizes[group_id] != binding.block_size:
+            raise ValueError("Host table and MemCache page geometry must match")
+        self._host_page_mapper = (group_id, binding)
+
+    def append_block_ids(self, req_index, new_block_ids, overwrite):
+        # Translate at staging time, before R2 builds Prefill, Decode and mirror
+        # slots. Scheduler metadata and the resident/hot groups stay logical.
+        if self._host_page_mapper is not None and not self.redirect_writes_to_null_block:
+            group, binding = self._host_page_mapper
+            groups = list(new_block_ids)
+            groups[group] = binding.page_ids(groups[group])
+            new_block_ids = tuple(groups)
+        super().append_block_ids(req_index, new_block_ids, overwrite)
 
     def __init__(
         self,

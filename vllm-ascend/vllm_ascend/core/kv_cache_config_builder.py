@@ -273,6 +273,14 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         return groups
 
     def _get_native_groups(self, vllm_config, configs):
+        # R2 can coalesce dense MLA and C8 Indexer layers into one block
+        # table. HiSparse PD publishes them as two independent Store families.
+        transfer = getattr(vllm_config, "kv_transfer_config", None)
+        if getattr(transfer, "kv_connector", None) == "HiSparsePoolProducerConnector":
+            indexer = {k: c for k, c in configs.items() if isinstance(c.spec, AscendSFAIndexerCacheSpec)}
+            main = {k: c for k, c in configs.items() if k not in indexer}
+            if main and indexer and all(isinstance(c.spec, MLAAttentionSpec) for c in main.values()):
+                return [KVCacheGroup.from_layers(main), KVCacheGroup.from_layers(indexer)]
         if _is_hisparse_enabled(vllm_config):
             hisparse_groups = get_hybrid_sfa_hisparse_groups(vllm_config, configs)
             if hisparse_groups is None:
