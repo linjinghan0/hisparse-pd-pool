@@ -1,0 +1,70 @@
+diff --git a/src/memcache/csrc/local_service/mmc_bm_proxy.cpp b/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
+index 1464426..550f64a 100644
+--- a/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
++++ b/src/memcache/csrc/local_service/mmc_bm_proxy.cpp
+@@ -67,8 +67,6 @@ Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_c
+         return initRet;
+     }
+ 
+-    bmRankId_ = MFSmemApi::SmemBmGetRankId();
+-
+     auto ret = InternalCreateBm(createConfig);
+     if (ret != MMC_OK) {
+         MMC_LOG_ERROR("Internal create bm failed");
+@@ -77,6 +75,18 @@ Result MmcBmProxy::InitBm(const mmc_bm_init_config_t &initConfig, const mmc_bm_c
+         return ret;
+     }
+ 
++    // With automatic ranking the global getter can still report UINT32_MAX.
++    // Only the created BM entry owns the resolved rank.
++    bmRankId_ = MFSmemApi::SmemBmGetRankId(handle_);
++    if (bmRankId_ >= initConfig.worldSize) {
++        MMC_LOG_ERROR("Invalid rank from BM handle: " << bmRankId_);
++        MFSmemApi::SmemBmDestroy(handle_);
++        handle_ = nullptr;
++        MFSmemApi::SmemBmUninit(0);
++        MFSmemApi::SmemUninit();
++        return MMC_ERROR;
++    }
++
+     if (MFSmemApi::SmemBmJoin(handle_, 0) != 0) {
+         MMC_LOG_ERROR("Failed to join smem bm");
+         MFSmemApi::SmemBmDestroy(handle_);
+diff --git a/src/memcache/csrc/under_api/mf_smem/smem_bm_api.cpp b/src/memcache/csrc/under_api/mf_smem/smem_bm_api.cpp
+index ea1cc21..d15301e 100644
+--- a/src/memcache/csrc/under_api/mf_smem/smem_bm_api.cpp
++++ b/src/memcache/csrc/under_api/mf_smem/smem_bm_api.cpp
+@@ -64,7 +64,7 @@ Result MFSmemApi::LoadAllSymbols()
+     DL_LOAD_SYM(gSmemBmConfigInit, smemBmConfigInitFunc, gSmemHandle, "smem_bm_config_init");
+     DL_LOAD_SYM(gSmemBmInit, smemBmInitFunc, gSmemHandle, "smem_bm_init");
+     DL_LOAD_SYM(gSmemBmUnInit, smemBmUnInitFunc, gSmemHandle, "smem_bm_uninit");
+-    DL_LOAD_SYM(gSmemBmGetRankId, smemBmGetRankIdFunc, gSmemHandle, "smem_bm_get_rank_id");
++    DL_LOAD_SYM(gSmemBmGetRankId, smemBmGetRankIdFunc, gSmemHandle, "smem_bm_get_rank_id_by_handle");
+     DL_LOAD_SYM(gSmemBmCreate2, smemBmCreate2Func, gSmemHandle, "smem_bm_create2");
+     DL_LOAD_SYM(gSmemBmDestroy, smemBmDestroyFunc, gSmemHandle, "smem_bm_destroy");
+     DL_LOAD_SYM(gSmemBmJoin, smemBmJoinFunc, gSmemHandle, "smem_bm_join");
+diff --git a/src/memcache/csrc/under_api/mf_smem/smem_bm_api.h b/src/memcache/csrc/under_api/mf_smem/smem_bm_api.h
+index be493ed..f58cac5 100644
+--- a/src/memcache/csrc/under_api/mf_smem/smem_bm_api.h
++++ b/src/memcache/csrc/under_api/mf_smem/smem_bm_api.h
+@@ -32,7 +32,7 @@ using smemGetAndClearLastErrMsgFunc = const char *(*)();
+ using smemBmConfigInitFunc = int32_t (*)(smem_bm_config_t *);
+ using smemBmInitFunc = int32_t (*)(const char *, uint32_t, uint16_t, const smem_bm_config_t *);
+ using smemBmUnInitFunc = void (*)(uint32_t);
+-using smemBmGetRankIdFunc = uint32_t (*)();
++using smemBmGetRankIdFunc = uint32_t (*)(smem_bm_t);
+ using smemBmCreate2Func = smem_bm_t (*)(uint32_t, const smem_bm_create_option_t *);
+ using smemBmDestroyFunc = void (*)(smem_bm_t);
+ using smemBmJoinFunc = int32_t (*)(smem_bm_t, uint32_t);
+@@ -104,9 +104,9 @@ public:
+         gSmemBmUnInit(flags);
+     }
+ 
+-    static uint32_t SmemBmGetRankId(void)
++    static uint32_t SmemBmGetRankId(smem_bm_t handle)
+     {
+-        return gSmemBmGetRankId();
++        return gSmemBmGetRankId(handle);
+     }
+ 
+     static smem_bm_t SmemBmCreate2(uint32_t id, const smem_bm_create_option_t *option)
