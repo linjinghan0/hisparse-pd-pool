@@ -402,6 +402,15 @@ class HiSparseConnector(AscendHiSparseConnector, HostPageSource):
         if self.leader and source.handoff_id:
             self.handoff_releases.release(source, tuple(dict.fromkeys(source.keys)))
 
+    def bind_connector_metadata(self, connector_metadata):
+        # MRV2 calls this before replay even for a decode with no new pages.
+        # Captured Gather bypasses Python property access on MemCacheLayer.
+        if not self._vllm_config.model_config.enforce_eager:
+            if torch.npu.is_current_stream_capturing():
+                raise RuntimeError("HiSparse PD metadata must be bound outside graph capture")
+            get_memcache_worker(self._vllm_config).binding.check_live()
+        super().bind_connector_metadata(connector_metadata)
+
     def start_load_kv(self, forward_context, **kwargs):
         worker = get_memcache_worker(self._vllm_config)
         metadata = self._get_connector_metadata()

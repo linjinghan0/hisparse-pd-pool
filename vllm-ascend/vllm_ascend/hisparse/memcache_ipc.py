@@ -26,8 +26,23 @@ _HEADER = struct.Struct("!I")
 
 def topology(config):
     p = config.parallel_config
-    if p.world_size == 1 and p.distributed_executor_backend == "uni" and config.model_config.enforce_eager:
-        return 1
+    if p.world_size == 1 and p.distributed_executor_backend == "uni":
+        if config.model_config.enforce_eager:
+            return 1
+        from vllm.config import CUDAGraphMode
+
+        transfer = config.kv_transfer_config
+        if (
+            transfer.kv_role == "kv_consumer"
+            and transfer.kv_connector == "HiSparseConnector"
+            and transfer.kv_connector_module_path == "vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer"
+            and config.compilation_config.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+            and not config.attention_config.hisparse_config.eager_host_mirror
+            and p.tensor_parallel_size == p.local_world_size == 1
+            and p.decode_context_parallel_size == p.prefill_context_parallel_size == p.pipeline_parallel_size == 1
+        ):
+            return 1
+        raise ValueError("HiSparse PD graphs require a TP1 uni consumer, FULL_DECODE_ONLY and eager_host_mirror=false")
     tp = p.tensor_parallel_size
     if (
         not config.model_config.enforce_eager

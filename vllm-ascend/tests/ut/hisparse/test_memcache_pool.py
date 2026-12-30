@@ -626,3 +626,98 @@ class TestMemCachePool(unittest.TestCase):
         for size in (0, -1, 2**31):
             with self.subTest(size=size), self.assertRaises(ValueError):
                 self.transfer.copy(torch.tensor([16]), torch.tensor([32]), torch.tensor([size]), to_host=False)
+
+
+class TestMemCacheDecodeGraph(unittest.TestCase):
+    def test_replay_window_covers_future_pages_and_reuse(self):
+        store = CpuStore()
+        binding = MemCacheBinding(
+            MemCacheTransfer(store, torch.device("cpu")),
+            8,
+            128,
+            {"layer_0": 656, "layer_1": 656},
+            dram_pool_gva=store.POOL_GVA,
+            mapper=store.map_device,
+            fixed_window=True,
+        )
+        binding.deadline = deadline()
+        layer = binding.layer(
+            "layer_1",
+            SimpleNamespace(row_width=656, kv_dtype=torch.uint8, hot=SimpleNamespace(block_size=128), rows_per_unit=1),
+        )
+        captured = (layer.device_ptr, layer.rows)
+        self.assertLess(captured[1], 2**31)
+        for generation, page in enumerate((4, 131073, binding.max_pages - 1, 17)):
+            address = page * binding.page_bytes
+            raw = {1: ("a", generation, store.POOL_GVA + address, store.POOL_DVA + address)}
+            binding.install(binding.place(raw))
+            self.assertEqual(binding.page_ids([0, 1]), [0, page])
+            self.assertEqual((layer.device_ptr, layer.rows), captured)
+            self.assertLess(page * 128 + 127, captured[1])
+            binding.remove(1)
+            with self.assertRaisesRegex(RuntimeError, "Unreserved"):
+                binding.page_ids([1])
+        with self.assertRaisesRegex(ValueError, "window"):
+            binding.place({1: ("b", 9, store.POOL_GVA, store.POOL_DVA + captured[1] * 656)})
+
+    def test_only_decode_graph_for_uni_consumer(self):
+        from vllm.config import CUDAGraphMode
+
+        from vllm_ascend.hisparse.memcache_ipc import topology
+
+        p = SimpleNamespace(
+            world_size=1,
+            distributed_executor_backend="uni",
+            tensor_parallel_size=1,
+            local_world_size=1,
+            pipeline_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+        )
+        transfer = SimpleNamespace(
+            kv_role="kv_consumer",
+            kv_connector="HiSparseConnector",
+            kv_connector_module_path="vllm_ascend.distributed.kv_transfer.pd_pool.hisparse_consumer",
+        )
+        sparse = SimpleNamespace(eager_host_mirror=False)
+        cfg = SimpleNamespace(
+            parallel_config=p,
+            kv_transfer_config=transfer,
+            model_config=SimpleNamespace(enforce_eager=False),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY),
+            attention_config=SimpleNamespace(hisparse_config=sparse),
+        )
+        self.assertEqual(topology(cfg), 1)
+        for obj, name, value in (
+            (cfg.compilation_config, "cudagraph_mode", CUDAGraphMode.FULL),
+            (cfg.compilation_config, "cudagraph_mode", CUDAGraphMode.PIECEWISE),
+            (sparse, "eager_host_mirror", True),
+            (p, "prefill_context_parallel_size", 2),
+            (transfer, "kv_role", "kv_producer"),
+            (transfer, "kv_connector_module_path", None),
+        ):
+            with patch.object(obj, name, value), self.assertRaises(ValueError):
+                topology(cfg)
+
+    def test_graph_capture_rejects_store_dma(self):
+        store = Mock()
+        transfer = MemCacheTransfer(store, torch.device("cpu"))
+        with patch.object(torch, "npu", create=True) as npu:
+            npu.is_current_stream_capturing.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "outside graph"):
+                transfer.copy(None, None, None, to_host=True)
+            store.batch_copy.assert_not_called()
+
+    def test_expired_mapping_stops_replay_even_without_import(self):
+        from vllm_ascend.distributed.kv_transfer.pd_pool import hisparse_consumer as consumer
+
+        connector = object.__new__(consumer.HiSparseConnector)
+        connector._vllm_config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False))
+        with (
+            patch.object(consumer, "get_memcache_worker") as get_worker,
+            patch.object(torch, "npu", create=True) as npu,
+        ):
+            npu.is_current_stream_capturing.return_value = False
+            get_worker.return_value.binding.check_live.side_effect = RuntimeError("expired")
+            with self.assertRaisesRegex(RuntimeError, "expired"):
+                connector.bind_connector_metadata(None)

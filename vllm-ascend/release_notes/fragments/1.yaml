@@ -2,8 +2,8 @@ pr: 1
 entries:
   - category: feature
     text: >-
-      HiSparse users testing the vLLM R2 provider API on Ascend A3 in eager
-      mode can select `ascend_memcache` to map Main KV through the existing
+      HiSparse users testing the vLLM R2 provider API on Ascend A3
+      can select `ascend_memcache` to map Main KV through the existing
       Resolve and Gather kernels. The worker queries the joined Host window
       with `get_dram_pool_gva()`. Older SDKs require an explicit
       `host_pool_provider.dram_pool_gva`. The default Host tensor path is
@@ -20,3 +20,8 @@ entries:
       Set `save_decode_cache` to false to disable full decode chunk
       publication. Set `enable_lookup` to true on D for ordinary prefix
       lookup. Use sessions shorter than 59 minutes until renewal is available.
+  - category: feature
+    text: >-
+      On A3, HiSparse P/D users can opt into `FULL_DECODE_ONLY` on a TP1
+      decode worker with the `uni` executor and `eager_host_mirror=false`.
+      Keep prefill in eager mode. Other topologies still require eager execution.

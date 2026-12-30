@@ -83,7 +83,7 @@ class MemCacheTransfer:
         if self.failed:
             raise RuntimeError("Previous MemCache DMA failed, restart the worker")
         if torch.npu.is_current_stream_capturing():
-            raise RuntimeError("MemCache HiSparse currently requires eager execution")
+            raise RuntimeError("MemCache DMA must run outside graph capture")
         if any(
             t.device.type != "cpu" or t.dtype != torch.int64 or t.ndim != 1 or t.shape != src.shape
             for t in (src, dst, sizes)

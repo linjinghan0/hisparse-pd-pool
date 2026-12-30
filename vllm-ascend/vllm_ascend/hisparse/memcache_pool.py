@@ -78,7 +78,15 @@ class MemCacheLayer:
 
 class MemCacheBinding(HostKVBinding):
     def __init__(
-        self, transfer, num_blocks: int, block_size: int, layers: dict[str, int], *, dram_pool_gva: int, mapper
+        self,
+        transfer,
+        num_blocks: int,
+        block_size: int,
+        layers: dict[str, int],
+        *,
+        dram_pool_gva: int,
+        mapper,
+        fixed_window: bool = False,
     ):
         if num_blocks < 2 or block_size <= 0 or not layers or min(layers.values()) <= 0:
             raise ValueError("Invalid HiSparse Host pool dimensions")
@@ -104,7 +112,11 @@ class MemCacheBinding(HostKVBinding):
         self.mapper = mapper
         self.pool_gva = dram_pool_gva
         self.base = mapper(dram_pool_gva, 1)
-        self.host_rows = block_size
+        # Resolve captures host_rows by value and Gather specializes on it. A
+        # replay can address pages mapped long after capture. This bounds row
+        # IDs only. place() and page_ids() still validate each live mapping.
+        self.fixed_window = fixed_window
+        self.host_rows = self.layout.max_pages * block_size if fixed_window else block_size
         self.deadline = 0.0
 
     def check_live(self):
@@ -150,9 +162,10 @@ class MemCacheBinding(HostKVBinding):
         for space, index in self._ranges.items():
             for block in blocks.values():
                 index[getattr(block, space) // self.object_bytes] = block
-        # HOST_ROWS is constexpr in Gather. Bound recompilations as the window grows.
-        needed = (max(b.page for b in blocks.values()) + 1) * self.block_size
-        self.host_rows = max(self.host_rows, min(1 << (needed - 1).bit_length(), 2**31 - 1))
+        if not self.fixed_window:
+            # Bound eager recompilations as the window grows.
+            needed = (max(b.page for b in blocks.values()) + 1) * self.block_size
+            self.host_rows = max(self.host_rows, min(1 << (needed - 1).bit_length(), 2**31 - 1))
 
     def remove(self, logical):
         block = self.blocks.pop(logical)
@@ -651,7 +664,15 @@ def create_memcache_provider(config, caches, *, is_worker):
     try:
         pool_gva = resolve_dram_pool_gva(region.store, options.get("dram_pool_gva"))
         transfer = MemCacheTransfer(region.store, device)
-        binding = MemCacheBinding(transfer, count, block, layers, dram_pool_gva=pool_gva, mapper=MemFabricMapper())
+        binding = MemCacheBinding(
+            transfer,
+            count,
+            block,
+            layers,
+            dram_pool_gva=pool_gva,
+            mapper=MemFabricMapper(),
+            fixed_window=not config.model_config.enforce_eager,
+        )
         worker = MemCacheWorker(session, binding, size, torch.npu.synchronize)
         if remote:
             from vllm.distributed import get_tp_group
