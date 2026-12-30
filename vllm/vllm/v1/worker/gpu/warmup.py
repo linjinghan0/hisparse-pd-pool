@@ -169,11 +169,15 @@ def _run_step(
 
 class _WarmupBlockIds:
     """Hands out distinct block IDs within each KV block pool, from 1: block 0
-    is the null block. Every ID is 0 while writes go to the null block."""
+    is the null block. Groups requiring a reservation always use block 0.
+    All groups use block 0 while preserving serving state."""
 
     def __init__(self, model_runner: GPUModelRunner) -> None:
         kv_cache_config = model_runner.kv_cache_config
         self._pool_ids = kv_cache_config.block_pool_ids
+        self.null_group_ids = getattr(
+            model_runner.block_tables, "warmup_null_group_ids", ()
+        )
         num_pools = max(self._pool_ids, default=0) + 1
         self._model_runner = model_runner
         self._capacities = [num_committable_kv_blocks(model_runner)] + [
@@ -186,8 +190,9 @@ class _WarmupBlockIds:
 
     def _blocks_per_pool(self, block_counts: Sequence[int]) -> list[int]:
         per_pool = [0] * len(self._capacities)
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
-            per_pool[pool_id] += num_blocks
+        for group_id, num_blocks in enumerate(block_counts):
+            if group_id not in self.null_group_ids:
+                per_pool[self._pool_ids[group_id]] += num_blocks
         return per_pool
 
     def num_reqs_fitting(self, block_counts: Sequence[int]) -> int:
@@ -215,7 +220,11 @@ class _WarmupBlockIds:
         if self.writes_to_null_block:
             return tuple(array("i", [0] * num_blocks) for num_blocks in block_counts)
         block_ids = []
-        for pool_id, num_blocks in zip(self._pool_ids, block_counts):
+        for group_id, num_blocks in enumerate(block_counts):
+            if group_id in self.null_group_ids:
+                block_ids.append(array("i", [0] * num_blocks))
+                continue
+            pool_id = self._pool_ids[group_id]
             start = self._num_allocated[pool_id]
             self._num_allocated[pool_id] += num_blocks
             assert self._num_allocated[pool_id] < self._capacities[pool_id]

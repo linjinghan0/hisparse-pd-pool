@@ -24,7 +24,6 @@ import vllm.envs as envs
 from vllm.logger import enable_trace_function_call, init_logger
 from vllm.platforms import current_platform
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
-from vllm.utils import random_uuid
 from vllm.utils.math_utils import cdiv
 
 from .attention import AttentionConfig, HiSparseConfig
@@ -1814,8 +1813,10 @@ class VllmConfig:
 
     def __post_init__(self):
         """Verify configs are valid & consistent with each other."""
-        # To give each torch profile run a unique instance name.
-        self.instance_id = f"{time.time_ns()}"
+        # EngineCore revalidates this config after the startup handshake.
+        # Workers and host pools may already be registered under this ID.
+        if not self.instance_id:
+            self.instance_id = f"{time.time_ns()}"
 
         if self.model_config is not None and self.model_config.is_submodel_config:
             # Derived view: the parent config was already validated. The code below
@@ -2553,9 +2554,6 @@ class VllmConfig:
             )
 
             self._raise_dbo_thresholds_for_spec_decode()
-
-        if not self.instance_id:
-            self.instance_id = random_uuid()[:5]
 
         if self.reasoning_config is not None and self.model_config is not None:
             self.reasoning_config.initialize_token_ids(self.model_config)
